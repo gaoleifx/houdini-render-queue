@@ -758,7 +758,13 @@ export component AppWindow inherits Window {
                         TBtn { label: "取消"; kind: 3; w: 64px; clicked => { root.cancel-all(); } }
                         VRule { }
                         // 多机：点开看有哪些机器在跑、各自槽位与当前任务
-                        TBtn { label: root.device-label; w: 64px; clicked => { root.toggle-devices(); } }
+                        // 开合在界面这边翻转：Rust 侧的回调只负责让引擎推一份最新快照，
+                        // 它不碰 devices-open（以前两边都没翻，按钮就成了死键）
+                        TBtn {
+                            label: root.device-label;
+                            w: 64px;
+                            clicked => { root.devices-open = !root.devices-open; root.toggle-devices(); }
+                        }
                         Rectangle { width: 4px; height: 1px; }
                         // 外观
                         // 与「开始 / 暂停 / 取消」同宽：46px 时两字几乎顶到边框，留白比隔壁按钮
