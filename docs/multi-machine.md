@@ -1,6 +1,7 @@
 # 多机渲染（局域网 Worker）设计
 
-> **只想把另一台机器接进来用**：看 [`join-machine.md`](join-machine.md)，那是照做即可的操作手册。
+> **只想把另一台机器接进来用**：看 [`join-machine.md`](join-machine.md)（人工版）或
+> [`agent-join-worker.md`](agent-join-worker.md)（Agent 执行版）。
 > 本文解释「为什么这样设计」。
 
 > 面向接手的 Agent：本文是**设计文档**，不是已完成的功能。要实现时按第 6 节的改动清单动手，

@@ -80,7 +80,8 @@ python tools/peek_icon.py dist/houdini-render-queue.exe check.png   # 校验 exe
 
 ## 多机渲染（局域网）
 
-**给第二台机器做配置请照 [`docs/join-machine.md`](docs/join-machine.md) 走**，一步步带检查点。
+**给第二台机器做配置请照 [`docs/join-machine.md`](docs/join-machine.md) 走**，一步步带检查点；
+让 AI Agent 代为配置则用 [`docs/agent-join-worker.md`](docs/agent-join-worker.md)。
 下面是行为说明，不是配置步骤。
 
 主控还是这个程序，其他机器只当执行端。**前提是工程和资源都在共享盘上、
