@@ -1,0 +1,677 @@
+//! 真进程联调（E2E）。
+//!
+//! 这些用例起**真的 worker 子进程**（同一个 exe 加 `--worker`），走完
+//! 握手 → 派块 → 跑 hython → 回报 → 落盘 的全链路，而不是在测试里假装一个 worker。
+//!
+//! 环境依赖：`devtest/inst/22.0.429/bin/hython.bat`（假 hython，不用装 Houdini）。
+//! 缺 exe 或缺假 hython 时直接跳过，别在别人的机器上红一片。
+
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::remote::{AssignReq, DoneKind, Hub, HubEvent, Msg, WorkerView, PROTO};
+
+struct Proc(Child);
+
+impl Drop for Proc {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn worker_exe() -> Option<PathBuf> {
+    // 测试二进制在 target/debug/deps/ 下，worker 是 target/debug/houdini-render-queue.exe
+    let cur = std::env::current_exe().ok()?;
+    let debug = cur.parent()?.parent()?;
+    let exe = debug.join("houdini-render-queue.exe");
+    exe.exists().then_some(exe)
+}
+
+fn fake_hython() -> Option<PathBuf> {
+    let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("devtest/inst/22.0.429/bin/hython.bat");
+    p.exists().then_some(p)
+}
+
+fn spawn_worker(
+    exe: &Path,
+    hy: &Path,
+    port: u16,
+    token: &str,
+    slots: u32,
+    frame_sec: &str,
+) -> Proc {
+    let child = Command::new(exe)
+        .arg("--worker")
+        .arg("--connect")
+        .arg(format!("127.0.0.1:{port}"))
+        .arg("--token")
+        .arg(token)
+        .arg("--slots")
+        .arg(slots.to_string())
+        .env("HRQ_HYTHON", hy)
+        .env("HRQ_FAKE_FRAME_SEC", frame_sec)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("起不来 worker 子进程");
+    Proc(child)
+}
+
+fn wait_online(rx: &Receiver<HubEvent>, wait: Duration) -> Option<WorkerView> {
+    let deadline = Instant::now() + wait;
+    while Instant::now() < deadline {
+        if let Ok(HubEvent::Online(v)) = rx.recv_timeout(Duration::from_millis(200)) {
+            return Some(v);
+        }
+    }
+    None
+}
+
+/// 假 hip：render.py 里 `hou.hipFile.load` 是空实现，有这个文件就够
+fn fake_hip(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join("hrq-live").join(tag);
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = dir.join("sh010.hip");
+    std::fs::write(&p, b"# fake hip for live test\n").unwrap();
+    p
+}
+
+fn block_name(frames: &[i32]) -> String {
+    match (frames.first(), frames.last()) {
+        (Some(a), Some(b)) if a == b => format!("{a}"),
+        (Some(a), Some(b)) => format!("{a}-{b}"),
+        _ => "-".into(),
+    }
+}
+
+fn req(job: &str, chunk: &str, hip: &Path, frames: Vec<i32>) -> AssignReq {
+    AssignReq {
+        job: job.into(),
+        chunk: chunk.into(),
+        hip: hip.to_string_lossy().to_string(),
+        node: "/out/geo_cache".into(),
+        houdini: "22.0.429".into(),
+        output: "$HIP/geo/cache.$F4.bgeo.sc".into(),
+        frames,
+        exclude: Vec::new(),
+    }
+}
+
+/// 跑到收到一块的结束回报为止：返回（帧回报, 结束类型, 明细）
+fn collect(rx: &Receiver<HubEvent>, wait: Duration) -> (Vec<i32>, Option<(DoneKind, String)>) {
+    let mut frames = Vec::new();
+    let mut done = None;
+    let deadline = Instant::now() + wait;
+    while Instant::now() < deadline && done.is_none() {
+        match rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(HubEvent::Frame { frame, .. }) => frames.push(frame),
+            Ok(HubEvent::Done { kind, detail, .. }) => done = Some((kind, detail)),
+            Ok(_) => {}
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    (frames, done)
+}
+
+/// 全链路：握手 → 派一块 → 逐帧回报 → 结束 → 输出文件真的落盘。
+#[test]
+fn live_chunk_end_to_end() {
+    let (Some(exe), Some(hy)) = (worker_exe(), fake_hython()) else {
+        eprintln!("缺 worker exe 或假 hython，跳过");
+        return;
+    };
+    let port = 17911;
+    let Ok((hub, rx)) = Hub::start(port, "TK1") else {
+        eprintln!("端口 {port} 被占用，跳过");
+        return;
+    };
+    let _w = spawn_worker(&exe, &hy, port, "TK1", 1, "0.02");
+    let v = wait_online(&rx, Duration::from_secs(30)).expect("worker 没上线");
+    assert_eq!(v.slots, 1);
+    assert!(v.online && !v.paused);
+    assert!(v.houdini.contains("22.0.429"), "版本上报不对：{}", v.houdini);
+
+    let hip = fake_hip("e2e");
+    let frames: Vec<i32> = (9401..=9405).collect();
+    let t = hub
+        .dispatch(&req("k::5400", "9401-9405", &hip, frames.clone()))
+        .expect("没有可用 worker");
+    assert_eq!(t.host, v.host);
+
+    let (mut got, done) = collect(&rx, Duration::from_secs(90));
+    got.sort();
+    assert_eq!(got, frames, "帧回报不全（少了就是进度账丢了）");
+    let (kind, detail) = done.expect("没收到结束回报");
+    assert_eq!(kind, DoneKind::Ok, "{detail}");
+
+    // 假 hython 的 $HIP 指向 devtest/out，输出应该逐帧落盘
+    let out = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("devtest/out/geo");
+    for f in &frames {
+        let p = out.join(format!("cache.{f:04}.bgeo.sc"));
+        assert!(p.exists(), "输出没写出来：{}", p.display());
+    }
+
+    // 这一块跑完后槽位必须还回来，否则设备面板会永远少一台机器的产能
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline && hub.idle_slots() != 1 {
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(hub.idle_slots(), 1, "结束后槽位没还回来");
+}
+
+/// 工程不可见 → worker 当场 reject，主控把帧退回队列，且**不能**算成执行失败
+/// （不然几台机器都缺路径就把任务判死了，本机连试都没试过）。
+#[test]
+fn live_reject_missing_hip() {
+    let (Some(exe), Some(hy)) = (worker_exe(), fake_hython()) else {
+        return;
+    };
+    let port = 17912;
+    let Ok((hub, rx)) = Hub::start(port, "") else {
+        return;
+    };
+    let _w = spawn_worker(&exe, &hy, port, "", 1, "0.02");
+    assert!(
+        wait_online(&rx, Duration::from_secs(30)).is_some(),
+        "worker 没上线"
+    );
+
+    let hip = std::env::temp_dir().join("hrq-live/nope/nope.hip");
+    let _ = std::fs::remove_file(&hip);
+    assert!(hub.dispatch(&req("k::5401", "1-3", &hip, vec![1, 2, 3])).is_some());
+
+    let (frames, done) = collect(&rx, Duration::from_secs(30));
+    assert!(frames.is_empty(), "拒单的块不该报帧：{frames:?}");
+    let (kind, detail) = done.expect("没收到结束回报");
+    assert_eq!(kind, DoneKind::Reject, "拒单被当成 {kind:?} 了：{detail}");
+    assert!(
+        detail.contains("工程不可见") || detail.contains("拒绝"),
+        "{detail}"
+    );
+
+    // 同一个块不会再派回同一台（Hub 记了 rejected）
+    let req2 = req("k::5401", "1-3", &hip, vec![1, 2, 3]);
+    assert!(hub.dispatch(&req2).is_none(), "被拒的块又派回同一台了");
+}
+
+/// 2 槽机器同时跑两块，取消**先派出去**的那块，另一块不受影响。
+/// 以前 master 只看「最后一次派发的块」、worker 只有一个全局取消标记，
+/// 这个场景一条取消消息都发不出去。
+#[test]
+fn live_cancel_first_of_two_chunks() {
+    let (Some(exe), Some(hy)) = (worker_exe(), fake_hython()) else {
+        return;
+    };
+    let port = 17913;
+    let Ok((hub, rx)) = Hub::start(port, "") else {
+        return;
+    };
+    let _w = spawn_worker(&exe, &hy, port, "", 1, "0.2");
+    let v = wait_online(&rx, Duration::from_secs(30)).expect("worker 没上线");
+
+    // 界面把槽位改成 2：顺带验一下 Msg::Slots 真生效（否则第二块派不出去）
+    hub.set_slots(v.id, 2);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && hub.idle_slots() != 2 {
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(hub.idle_slots(), 2, "调槽位没生效");
+
+    let hip = fake_hip("cancel");
+    let a: Vec<i32> = (9501..=9516).collect();
+    let b: Vec<i32> = (9521..=9524).collect();
+    let ca = block_name(&a);
+    let cb = block_name(&b);
+    assert!(
+        hub.dispatch(&req("k::5410", &ca, &hip, a.clone())).is_some(),
+        "第一块派不出去"
+    );
+    assert!(
+        hub.dispatch(&req("k::5410", &cb, &hip, b.clone())).is_some(),
+        "第二块派不出去（槽位没算对）"
+    );
+
+    thread::sleep(Duration::from_millis(900));
+    hub.cancel("k::5410", &ca);
+
+    let deadline = Instant::now() + Duration::from_secs(40);
+    let mut res: std::collections::HashMap<String, DoneKind> = Default::default();
+    let mut counts: std::collections::HashMap<String, usize> = Default::default();
+    while Instant::now() < deadline && res.len() < 2 {
+        match rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(HubEvent::Frame { chunk, .. }) => *counts.entry(chunk).or_default() += 1,
+            Ok(HubEvent::Done { chunk, kind, .. }) => {
+                res.insert(chunk, kind);
+            }
+            Ok(_) => {}
+            Err(_) => {}
+        }
+    }
+    assert_eq!(
+        res.get(&ca),
+        Some(&DoneKind::Canceled),
+        "先派出去的那块没被取消：{res:?}"
+    );
+    assert!(
+        counts.get(&ca).copied().unwrap_or(0) < a.len(),
+        "取消生效得太晚（整块已经跑完），用例失去意义"
+    );
+    assert_eq!(
+        res.get(&cb),
+        Some(&DoneKind::Ok),
+        "取消 A 把 B 也带停了：{res:?}"
+    );
+    assert_eq!(counts.get(&cb).copied().unwrap_or(0), b.len());
+}
+
+/// 口令不对：worker 收到 Denied 立刻退出（不无限重连），主控也不收它。
+#[test]
+fn live_wrong_token_exits() {
+    let (Some(exe), Some(hy)) = (worker_exe(), fake_hython()) else {
+        return;
+    };
+    let port = 17914;
+    let Ok((hub, _rx)) = Hub::start(port, "RIGHT") else {
+        return;
+    };
+    let mut w = spawn_worker(&exe, &hy, port, "WRONG", 1, "0.02");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut code = None;
+    while Instant::now() < deadline {
+        if let Ok(Some(st)) = w.0.try_wait() {
+            code = st.code();
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(code, Some(3), "口令不对的 worker 没有按约定退出（3）");
+    assert_eq!(hub.online_count(), 0);
+}
+
+/// 主控没了再回来：worker 应该带着 resume 重连，新主控接管在跑的块。
+/// 断线期间渲完的帧靠 Link 缓冲补发——少了这一环，那些帧会被重跑并覆盖输出。
+#[test]
+fn live_resume_after_master_restart() {
+    let (Some(exe), Some(hy)) = (worker_exe(), fake_hython()) else {
+        return;
+    };
+    let port = 17915;
+    let hip = fake_hip("resume");
+    // 帧数故意给足：要保证「重连那一刻这块还在跑」。机器忙的时候 python 起得慢，
+    // 12 帧 0.3s 的块可能在重连之前就跑完了，用例会变成测「空 resume」。
+    let frames: Vec<i32> = (9601..=9640).collect();
+    let chunk = block_name(&frames);
+
+    // 第一个主控：手写一个只会握手 + 派活的最小服务端。
+    // 先占住端口，worker 一上来就能连；接上以后立刻把监听关掉（等价于主控进程没了）。
+    let l = TcpListener::bind(("127.0.0.1", port)).expect("17915 被占用，跳过");
+    let _w = spawn_worker(&exe, &hy, port, "", 1, "0.3");
+    let (s, _) = l.accept().expect("worker 没连上来");
+    drop(l);
+
+    let (gone_tx, gone_rx) = std::sync::mpsc::channel::<()>();
+    {
+        let hip = hip.to_string_lossy().to_string();
+        let frames = frames.clone();
+        let chunk = chunk.clone();
+        thread::spawn(move || {
+            let _ = s.set_nodelay(true);
+            let mut wr = s.try_clone().unwrap();
+            let mut rd = BufReader::new(s.try_clone().unwrap());
+            let mut line = String::new();
+            let _ = rd.read_line(&mut line); // Hello
+            let welcome = Msg::Welcome {
+                seq: 0,
+                master: "FAKE".into(),
+                proto: PROTO,
+                poll_ms: 100,
+                resumed: 0,
+            };
+            let _ = writeln!(wr, "{}", welcome.to_line());
+            let assign = Msg::Assign {
+                seq: 1,
+                job: "k::5420".into(),
+                chunk,
+                hip,
+                node: "/out/geo_cache".into(),
+                houdini: "22.0.429".into(),
+                output: "$HIP/geo/cache.$F4.bgeo.sc".into(),
+                frames,
+            };
+            let _ = writeln!(wr, "{}", assign.to_line());
+            let _ = wr.flush();
+            // 等到两帧渲完再「进程消失」
+            let mut dones = 0;
+            while dones < 2 {
+                line.clear();
+                match rd.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        if line.contains("##DONE") {
+                            dones += 1;
+                        }
+                    }
+                }
+            }
+            drop(s); // 连接关掉
+            let _ = gone_tx.send(());
+        });
+    }
+    let _ = gone_rx.recv_timeout(Duration::from_secs(60));
+
+    let mut hub2 = None;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline {
+        if let Ok((h, rx)) = Hub::start(port, "") {
+            hub2 = Some((h, rx));
+            break;
+        }
+        thread::sleep(Duration::from_millis(300));
+    }
+    let (hub2, rx2) = hub2.expect("旧连接没放开，端口起不来");
+
+    let deadline = Instant::now() + Duration::from_secs(40);
+    let mut online = None;
+    let mut resumed: Option<Vec<i32>> = None;
+    while Instant::now() < deadline && (online.is_none() || resumed.is_none()) {
+        match rx2.recv_timeout(Duration::from_millis(200)) {
+            Ok(HubEvent::Online(v)) => online = Some(v),
+            Ok(HubEvent::Resumed { frames, .. }) => resumed = Some(frames),
+            Ok(_) => {}
+            Err(_) => {}
+        }
+    }
+    let online = online.expect("worker 没重连回来");
+    assert!(online.online);
+    assert_eq!(online.busy, 1, "接管来的块没算成忙，会再压一块上去");
+    assert_eq!(
+        resumed.map(|f| f.len()),
+        Some(frames.len()),
+        "resume 没报全帧，那些帧会被重跑"
+    );
+    assert_eq!(hub2.idle_slots(), 0, "接管期间不该有空闲槽");
+}
+
+// ===================== 引擎级：本机 + worker 一起跑 =====================
+//
+// 上面几个用例只验 Hub 与 worker 这条链。真正决定「多机是不是好用」的是引擎：
+// 帧怎么切、切给谁、本地和远端会不会抢同一帧、跑完账对不对。这里把整个
+// 引擎（queue::Engine）连同真 worker 子进程一起跑起来。
+
+use crate::db::Db;
+use crate::frames::FrameSet;
+use crate::model::{Category, Event, JobSpec, JobStatus, JobView};
+use crate::queue::{Cmd, Engine};
+
+fn job(id: &str, hip: &Path, hy: &Path, frames: FrameSet) -> JobSpec {
+    JobSpec {
+        id: id.into(),
+        project_key: "k".into(),
+        hip: hip.to_path_buf(),
+        hython: hy.to_path_buf(),
+        houdini: "22.0.429".into(),
+        shot: "sh010".into(),
+        node_path: "/out/geo_cache".into(),
+        node_type: "rop_geometry".into(),
+        category: Category::Cache,
+        output: "$HIP/geo/cache.$F4.bgeo.sc".into(),
+        frames,
+        sequential: false,
+    }
+}
+
+/// 起一套「主控引擎 + 一个真 worker」，返回引擎、事件口和一个杀进程的把手。
+fn rig(tag: &str, port: u16, exe: &Path, hy: &Path) -> (Engine, Receiver<Event>, Arc<Hub>, Proc) {
+    let dir = std::env::temp_dir().join("hrq-live").join(tag).join("appdata");
+    let _ = std::fs::remove_dir_all(&dir);
+    let db = Db::open_at(&dir.join("state.db")).unwrap();
+    let (etx, erx) = std::sync::mpsc::channel::<Event>();
+    let eng = Engine::spawn(etx, db);
+    let (hub, hrx) = Hub::start(port, "").expect("起不来 Hub");
+    eng.send(Cmd::AttachHub(hub.clone(), hrx));
+    let w = spawn_worker(exe, hy, port, "", 1, "0.08");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < deadline && hub.online_count() == 0 {
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(hub.online_count(), 1, "worker 没上线");
+    (eng, erx, hub, w)
+}
+
+/// 排空事件直到队列里出现指定状态；返回最后一次快照和这段时间的日志。
+fn pump_until(
+    erx: &Receiver<Event>,
+    want: JobStatus,
+    wait: Duration,
+) -> (Vec<JobView>, Vec<String>) {
+    let deadline = Instant::now() + wait;
+    let mut logs = Vec::new();
+    let mut last: Vec<JobView> = Vec::new();
+    while Instant::now() < deadline {
+        match erx.recv_timeout(Duration::from_millis(200)) {
+            Ok(Event::Queue(v)) => {
+                let hit = v.iter().any(|j| j.status == want.label());
+                last = v;
+                if hit {
+                    return (last, logs);
+                }
+            }
+            Ok(Event::Log(l)) => logs.push(l),
+            Ok(_) => {}
+            Err(_) => {}
+        }
+    }
+    (last, logs)
+}
+
+/// 40 帧的可分片任务 + 一个 worker：引擎应该切一半给远端、留一部分在本机，
+/// 两边都真的出力（卡片标签变成「多机 2」），最后 40 帧一帧不少。
+#[test]
+fn live_engine_splits_between_local_and_worker() {
+    let (Some(exe), Some(hy)) = (worker_exe(), fake_hython()) else {
+        return;
+    };
+    let hip = fake_hip("engine");
+    let (eng, erx, _hub, _w) = rig("engine", 17921, &exe, &hy);
+    let frames = FrameSet::parse("9701-9740").unwrap();
+    eng.send(Cmd::SetJobs(vec![job("k::5500", &hip, &hy, frames)]));
+    eng.send(Cmd::Start);
+
+    let (views, logs) = pump_until(&erx, JobStatus::Success, Duration::from_secs(180));
+    let j = views.first().expect("队列空了");
+    assert_eq!(
+        j.status,
+        JobStatus::Success.label(),
+        "日志：\n{}",
+        logs.join("\n")
+    );
+    assert_eq!(j.progress, 100);
+    assert_eq!(j.frames, "40 / 40 帧");
+    assert_eq!(
+        j.host, "多机 2",
+        "只有一台出过力（标签 {}），切分没生效",
+        j.host
+    );
+
+    let text = logs.join("\n");
+    assert!(text.contains("派给"), "没有派给远端的记录：\n{text}");
+    assert!(text.contains("开始："), "本机没跑起来：\n{text}");
+
+    let out = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("devtest/out/geo");
+    for f in 9701..=9740 {
+        let p = out.join(format!("cache.{f:04}.bgeo.sc"));
+        assert!(p.exists(), "第 {f} 帧没有输出：{}", p.display());
+    }
+    eng.send(Cmd::Shutdown);
+}
+
+/// 取消：本机线程和远端块都要停。
+/// 以前写成 if r.running {…} else if !r.blocks.is_empty() {…}，只取消本地那半，
+/// worker 会把自己那半渲到底——用户点了取消，机器还在跑。
+#[test]
+fn live_engine_cancel_stops_local_and_remote() {
+    let (Some(exe), Some(hy)) = (worker_exe(), fake_hython()) else {
+        return;
+    };
+    let hip = fake_hip("engine-cancel");
+    let (eng, erx, _hub, _w) = rig("engine-cancel", 17922, &exe, &hy);
+    let frames = FrameSet::parse("9801-9840").unwrap();
+    eng.send(Cmd::SetJobs(vec![job("k::5510", &hip, &hy, frames)]));
+    eng.send(Cmd::Start);
+
+    // 等到「既派给了远端、本机也开始跑」再取消
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut text = String::new();
+    let mut last: Vec<JobView> = Vec::new();
+    while Instant::now() < deadline {
+        match erx.recv_timeout(Duration::from_millis(200)) {
+            Ok(Event::Queue(v)) => last = v,
+            Ok(Event::Log(l)) => {
+                text.push_str(&l);
+                text.push('\n');
+            }
+            Ok(_) => {}
+            Err(_) => {}
+        }
+        if text.contains("派给") && text.contains("开始：") {
+            break;
+        }
+    }
+    assert!(text.contains("派给"), "没派给远端：\n{text}");
+    assert!(text.contains("开始："), "本机没跑起来：\n{text}");
+    let before = last.first().map(|j| j.progress).unwrap_or(0);
+
+    eng.send(Cmd::CancelAll);
+
+    // 采样 4 秒：取消之后进度应该基本不动（只有正在跑的那一帧会落地）
+    let sample_deadline = Instant::now() + Duration::from_secs(4);
+    let mut after = before;
+    while Instant::now() < sample_deadline {
+        match erx.recv_timeout(Duration::from_millis(200)) {
+            Ok(Event::Queue(v)) => {
+                if let Some(j) = v.first() {
+                    after = j.progress;
+                }
+                last = v;
+            }
+            Ok(Event::Log(l)) => {
+                text.push_str(&l);
+                text.push('\n');
+            }
+            Ok(_) => {}
+            Err(_) => {}
+        }
+    }
+    // 40 帧的 12% ≈ 5 帧：远端那半不停的话会再涨 40 以上
+    assert!(
+        after - before <= 12,
+        "取消后进度还在猛涨（{before}% → {after}%），远端那一半没停：\n{text}"
+    );
+
+    // 终态可能在上面的采样窗口里已经到了，没有新事件就别干等 20 秒
+    if last.first().map(|j| j.status.as_str()) != Some(JobStatus::Canceled.label()) {
+        let (v, _) = pump_until(&erx, JobStatus::Canceled, Duration::from_secs(20));
+        if !v.is_empty() {
+            last = v;
+        }
+    }
+    let views = last;
+    let st = views.first().map(|j| j.status.clone()).unwrap_or_default();
+    let dump: Vec<String> = views
+        .iter()
+        .map(|j| format!("{}={} {}", j.id, j.status, j.frames))
+        .collect();
+    assert_eq!(
+        st,
+        JobStatus::Canceled.label(),
+        "最终状态不是取消：{st}（{} 张卡：{dump:?}）\n{text}",
+        views.len()
+    );
+    eng.send(Cmd::Shutdown);
+}
+
+/// 关掉多机（UI 上那个开关）之后，worker 必须停手。
+/// 以前 stop() 只清空池子、不断连接：worker 手上的块会继续渲到结束，
+/// 而主控已经把那些帧退回本地队列——同一帧被两个进程写一遍。
+#[test]
+fn live_stop_multimachine_stops_worker() {
+    let (Some(exe), Some(hy)) = (worker_exe(), fake_hython()) else {
+        return;
+    };
+    let port = 17916;
+    let Ok((hub, rx)) = Hub::start(port, "") else {
+        return;
+    };
+    let _w = spawn_worker(&exe, &hy, port, "", 1, "0.15");
+    assert!(wait_online(&rx, Duration::from_secs(30)).is_some(), "worker 没上线");
+
+    let hip = fake_hip("stop");
+    let frames: Vec<i32> = (9901..=9940).collect();
+    assert!(hub
+        .dispatch(&req("k::5430", &block_name(&frames), &hip, frames.clone()))
+        .is_some());
+
+    // 等它真开始写盘，再关多机
+    let out = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("devtest/out/geo");
+    let count = |frames: &[i32]| {
+        frames
+            .iter()
+            .filter(|f| out.join(format!("cache.{f:04}.bgeo.sc")).exists())
+            .count()
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < deadline && count(&frames) < 2 {
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert!(count(&frames) >= 2, "worker 没跑起来");
+
+    hub.stop();
+    thread::sleep(Duration::from_millis(700));
+    let settled = count(&frames);
+    thread::sleep(Duration::from_secs(3));
+    let later = count(&frames);
+    assert!(
+        later - settled <= 2,
+        "关掉多机后 worker 还在渲（{settled} → {later} 帧），会和本地重跑抢同一批文件"
+    );
+}
+
+/// 同一台机器重连：设备面板不能一行行地攒「离线」条目。
+#[test]
+fn live_reconnect_does_not_duplicate_rows() {
+    let (Some(exe), Some(hy)) = (worker_exe(), fake_hython()) else {
+        return;
+    };
+    let port = 17917;
+    let Ok((hub, rx)) = Hub::start(port, "") else {
+        return;
+    };
+    let w = spawn_worker(&exe, &hy, port, "", 1, "0.02");
+    assert!(wait_online(&rx, Duration::from_secs(30)).is_some(), "worker 没上线");
+    assert_eq!(hub.views().len(), 1);
+
+    // 杀掉 worker 再起一个同名进程（同 COMPUTERNAME）：应当合并成一行
+    drop(w);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline && hub.online_count() != 0 {
+        thread::sleep(Duration::from_millis(100));
+    }
+    let _w2 = spawn_worker(&exe, &hy, port, "", 1, "0.02");
+    assert!(wait_online(&rx, Duration::from_secs(30)).is_some(), "worker 没重连");
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        hub.views().len(),
+        1,
+        "重连后设备面板多出一行：{:?}",
+        hub.views().iter().map(|v| (v.id, v.host.clone(), v.online)).collect::<Vec<_>>()
+    );
+}

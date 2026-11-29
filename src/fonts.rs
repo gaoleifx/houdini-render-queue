@@ -41,6 +41,158 @@ const POPULAR: &[(&str, &str)] = &[
     ("Georgia", "Georgia"),
 ];
 
+// ─────────────────────── 路径字体：反斜杠不能被画成「￥」 ───────────────────────
+//
+// 日文字体（Yu Gothic / Yu Gothic UI / Meiryo / MS Gothic …）把 U+005C 映射到「￥」字形，
+// 于是界面上所有 Windows 路径都变成 `Y:￥2026￥ZhuiGuang￥…`。这不是我们拼错了字符串，
+// 是字体里这两个码位共用同一个字形。
+//
+// 所以「路径」这类文字需要一个单独的族：正文族本身能把反斜杠画对，就用正文族（界面上
+// 仍然只有一个字体）；只有正文族画成「￥」时，才退回一个能把反斜杠画对的族（Consolas 等）。
+// 判定方法是问 GDI 要 `\` 和 `¥` 的字形 id：相等（或 `\` 干脆没有字形）就是这个毛病。
+
+#[cfg(windows)]
+mod gdi {
+    use std::ffi::c_void;
+
+    pub type Hdc = *mut c_void;
+    pub type Hgdiobj = *mut c_void;
+
+    #[link(name = "gdi32")]
+    unsafe extern "system" {
+        pub fn CreateCompatibleDC(hdc: Hdc) -> Hdc;
+        pub fn DeleteDC(hdc: Hdc) -> i32;
+        #[allow(clippy::too_many_arguments)]
+        pub fn CreateFontW(
+            height: i32,
+            width: i32,
+            escapement: i32,
+            orientation: i32,
+            weight: i32,
+            italic: u32,
+            underline: u32,
+            strike_out: u32,
+            char_set: u32,
+            out_precision: u32,
+            clip_precision: u32,
+            quality: u32,
+            pitch_and_family: u32,
+            face: *const u16,
+        ) -> Hgdiobj;
+        pub fn SelectObject(hdc: Hdc, obj: Hgdiobj) -> Hgdiobj;
+        pub fn DeleteObject(obj: Hgdiobj) -> i32;
+        pub fn GetGlyphIndicesW(
+            hdc: Hdc,
+            text: *const u16,
+            count: i32,
+            out: *mut u16,
+            flags: u32,
+        ) -> u32;
+    }
+}
+
+/// DEFAULT_CHARSET：让 GDI 按字体自身的中性字符集取字形，和 Slint 走同一套映射
+#[cfg(windows)]
+const DEFAULT_CHARSET: u32 = 1;
+/// GGI_MARK_NONEXISTING_GLYPHS：查不到字形时回 0xFFFF，而不是悄悄换成默认字形
+#[cfg(windows)]
+const GGI_MARK_NONEXISTING_GLYPHS: u32 = 1;
+#[cfg(windows)]
+const MISSING_GLYPH: u16 = 0xFFFF;
+
+/// 取 `\` 与 `¥` 在该字族里的字形 id。查不到字体/调用失败返回 None（当作没问题处理）。
+#[cfg(windows)]
+fn glyph_ids(family: &str) -> Option<(u16, u16)> {
+    use gdi::*;
+
+    let face: Vec<u16> = family.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let hdc = CreateCompatibleDC(std::ptr::null_mut());
+        if hdc.is_null() {
+            return None;
+        }
+        let font = CreateFontW(
+            -14,
+            0,
+            0,
+            0,
+            400,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            0,
+            0,
+            0,
+            0,
+            face.as_ptr(),
+        );
+        if font.is_null() {
+            DeleteDC(hdc);
+            return None;
+        }
+        let old = SelectObject(hdc, font);
+        let text = [u16::from(b'\\'), 0x00A5];
+        let mut ids = [0u16; 2];
+        let n = GetGlyphIndicesW(hdc, text.as_ptr(), 2, ids.as_mut_ptr(), GGI_MARK_NONEXISTING_GLYPHS);
+        SelectObject(hdc, old);
+        DeleteObject(font);
+        DeleteDC(hdc);
+        // GDI_ERROR 是 0xFFFFFFFF
+        if n == u32::MAX || n != 2 {
+            return None;
+        }
+        Some((ids[0], ids[1]))
+    }
+}
+
+/// 这个字族会不会把反斜杠画成「￥」。
+///
+/// 空串（系统默认）直接返回 false：Segoe UI 的反斜杠是正常的。
+pub fn yen_backslash(family: &str) -> bool {
+    if family.is_empty() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        match glyph_ids(family) {
+            Some((back, yen)) => back == MISSING_GLYPH || back == yen,
+            // 探测失败不折腾界面：宁可保持用户选的字体
+            None => false,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// 路径文本真正要用的字族。
+///
+/// 正文族正常 → 就用正文族（全界面仍是一个字体）；
+/// 正文族把反斜杠画成「￥」→ 退到候选里第一个装了的、且反斜杠正常的族；
+/// 都不行 → 交给系统默认（Segoe UI，反斜杠正常）。
+pub fn path_family(body: &str, installed: &[Family]) -> String {
+    pick_path_family(body, installed, yen_backslash)
+}
+
+/// `path_family` 的纯逻辑部分，探测函数抽出来是为了能单测。
+fn pick_path_family(body: &str, installed: &[Family], bad: fn(&str) -> bool) -> String {
+    if body.is_empty() || !bad(body) {
+        return body.to_string();
+    }
+    const CANDIDATES: &[&str] = &["Consolas", "Cascadia Mono", "Segoe UI", "Arial", "Tahoma"];
+    for want in CANDIDATES {
+        // 用枚举到的真实族名（大小写以系统为准），否则喂给 Slint 可能命不中
+        if let Some(f) = installed.iter().find(|f| f.id.eq_ignore_ascii_case(want)) {
+            if !bad(&f.id) {
+                return f.id.clone();
+            }
+        }
+    }
+    String::new()
+}
+
 /// 本机可选的字体族，第 0 项固定是「系统默认」。
 pub fn families() -> Vec<Family> {
     let all = system_families();
@@ -159,6 +311,51 @@ mod tests {
                 "置顶项的 id 不在枚举结果里: {}",
                 f.id
             );
+        }
+    }
+
+    fn fam(id: &str) -> Family {
+        Family {
+            id: id.into(),
+            label: id.into(),
+        }
+    }
+
+    /// 正文字体正常时，路径文字必须还是同一个字族（界面只有一个字体）
+    #[test]
+    fn path_family_keeps_healthy_body() {
+        let all = [fam("SimSun"), fam("Consolas")];
+        assert_eq!(pick_path_family("SimSun", &all, |_| false), "SimSun");
+        // 系统默认本身就是安全的，不该被替换成具体字族
+        assert_eq!(pick_path_family("", &all, |_| true), "");
+    }
+
+    /// 正文族把反斜杠画成「￥」时退回候选；候选也没有就交回系统默认
+    #[test]
+    fn path_family_falls_back_when_yen() {
+        let yen = |f: &str| f == "Yu Gothic UI";
+        let all = [fam("Yu Gothic UI"), fam("Consolas"), fam("Segoe UI")];
+        assert_eq!(pick_path_family("Yu Gothic UI", &all, yen), "Consolas");
+
+        let only_ui = [fam("Yu Gothic UI"), fam("Segoe UI")];
+        assert_eq!(pick_path_family("Yu Gothic UI", &only_ui, yen), "Segoe UI");
+
+        // 候选自己也是「￥」字体 → 跳过它继续找
+        let all_bad = |f: &str| matches!(f, "Yu Gothic UI" | "Consolas");
+        let mixed = [fam("Yu Gothic UI"), fam("Consolas"), fam("Arial")];
+        assert_eq!(pick_path_family("Yu Gothic UI", &mixed, all_bad), "Arial");
+
+        let none = [fam("Yu Gothic UI")];
+        assert_eq!(pick_path_family("Yu Gothic UI", &none, yen), "");
+    }
+
+    /// Consolas 的反斜杠是真反斜杠；空串不做探测
+    #[test]
+    #[cfg(windows)]
+    fn consolas_is_not_yen() {
+        assert!(!yen_backslash(""));
+        if families().iter().any(|f| f.id == "Consolas") {
+            assert!(!yen_backslash("Consolas"), "Consolas 不该把反斜杠画成 ￥");
         }
     }
 }

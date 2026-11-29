@@ -208,6 +208,9 @@ pub enum DoneKind {
     Preflight,
     Fail,
     Canceled,
+    /// 这台机器接不了这一块（工程不可见 / 没有对应版本）。不是执行失败——
+    /// 不能烧掉重试次数，否则「3 台机器都缺版本」会把任务判死，本机连试都没试过。
+    Reject,
 }
 
 impl DoneKind {
@@ -216,6 +219,7 @@ impl DoneKind {
             "ok" => DoneKind::Ok,
             "preflight" => DoneKind::Preflight,
             "canceled" => DoneKind::Canceled,
+            "reject" => DoneKind::Reject,
             _ => DoneKind::Fail,
         }
     }
@@ -260,6 +264,10 @@ struct Worker {
     busy: u32,
     vers: Vec<String>,
     out: Sender<String>,
+    /// 这条连接的另一个句柄。关多机时要用它把 socket 关掉：
+    /// 只清空池子不断连接的话，worker 手上的块会继续渲，主控这边已经把帧
+    /// 退回队列交给本地了——两个进程写同一帧的输出。
+    ctl: Option<TcpStream>,
     last_beat: Instant,
     online: bool,
     paused: bool,
@@ -277,6 +285,9 @@ struct Worker {
 struct Pool {
     workers: Vec<Worker>,
     next_seq: u64,
+    /// 界面给每台机器调过的槽数。worker 断线重连会重新报一遍命令行里的
+    /// `--slots`，不记这里的话「设备面板调到 4 槽」在它重连一次后就白调了。
+    desired: HashMap<String, u32>,
 }
 
 pub struct Hub {
@@ -302,6 +313,7 @@ impl Hub {
             pool: Mutex::new(Pool {
                 workers: Vec::new(),
                 next_seq: 1,
+                desired: HashMap::new(),
             }),
             tx: tx.clone(),
             port,
@@ -432,12 +444,36 @@ impl Hub {
     }
 
     /// 关掉多机：连接断开、在跑的块交回引擎退回队列。UI 开关用。
+    ///
+    /// 顺序很重要：先让每台 worker「当前帧结束后停下」，给 150ms 把话送到，
+    /// 再关 socket。只清池子不断连接的话，worker 会毫不知情地把整块渲完，
+    /// 而主控已经把那些帧退回本地队列——同一帧被两个进程写一遍。
     pub fn stop(&self) {
         if self.stop.swap(true, Ordering::SeqCst) {
             return; // 已经在停了
         }
+        {
+            let mut p = self.pool.lock().unwrap();
+            for w in p.workers.iter_mut() {
+                for (j, c) in &w.inflight {
+                    write_msg(
+                        &w.out,
+                        &Msg::Cancel {
+                            job: j.clone(),
+                            chunk: c.clone(),
+                        },
+                    );
+                }
+            }
+        }
+        if self.pool.lock().unwrap().workers.iter().any(|w| !w.inflight.is_empty()) {
+            thread::sleep(Duration::from_millis(150));
+        }
         let mut p = self.pool.lock().unwrap();
         for w in p.workers.iter_mut() {
+            if let Some(s) = &w.ctl {
+                let _ = s.shutdown(std::net::Shutdown::Both);
+            }
             let lost = std::mem::take(&mut w.inflight);
             w.online = false;
             w.busy = 0;
@@ -464,6 +500,11 @@ impl Hub {
         let Ok(read_half) = stream.try_clone() else {
             return;
         };
+        // 留给 stop() 关连接用（read_half 要跟着 BufReader 走，写口要挪进写线程）
+        let ctl = stream.try_clone().ok();
+        // 握手超时：连上来一句话不说的连接不能一直占一个线程。
+        // 收到 Hello 后清掉，正常会话是不限制的。
+        let _ = read_half.set_read_timeout(Some(Duration::from_secs(30)));
         let (out_tx, out_rx) = mpsc::channel::<String>();
 
         // 写线程：所有上行消息都从这里走，避免半行交错
@@ -529,18 +570,27 @@ impl Hub {
                         break;
                     }
                     let resumed = resume.len() as u32;
+                    // 握手完成，恢复成不限制（超时是抓「连上来不说话」的）
+                    if let Some(s) = &ctl {
+                        let _ = s.set_read_timeout(None);
+                    }
                     let mut p = self.pool.lock().unwrap();
+                    // 同一台机器重连（worker 重启 / 网络抖了一下）：把它的旧条目清掉，
+                    // 否则设备面板会随着每次重连多出一行「离线」。
+                    p.workers.retain(|w| !(w.host == host && !w.online));
                     p.next_seq += 1;
                     let id = p.next_seq as usize;
+                    let want_slots = p.desired.get(&host).copied().unwrap_or(slots.max(1));
                     p.workers.push(Worker {
                         id,
                         host: host.clone(),
-                        slots: slots.max(1),
+                        slots: want_slots,
                         // 接管来的块算它忙：不然主控会立刻再往这台压一块，
                         // 1 槽机器就同时跑两个 hython
                         busy: resumed,
                         vers: houdini.clone(),
                         out: out_tx.clone(),
+                        ctl: ctl.as_ref().and_then(|s| s.try_clone().ok()),
                         last_beat: Instant::now(),
                         online: true,
                         paused: false,
@@ -556,7 +606,23 @@ impl Hub {
                     });
                     worker_id = Some(id);
                     let wv = p.workers.last().map(view_of).unwrap_or_default();
+                    let slots_seq = if want_slots != slots.max(1) {
+                        p.next_seq += 1;
+                        Some(p.next_seq)
+                    } else {
+                        None
+                    };
                     drop(p);
+                    // 界面调过的槽数要重新下发：worker 重连后自己只记得命令行里的值
+                    if let Some(seq) = slots_seq {
+                        write_msg(
+                            &out_tx,
+                            &Msg::Slots {
+                                seq,
+                                slots: want_slots,
+                            },
+                        );
+                    }
                     write_msg(
                         &out_tx,
                         &Msg::Welcome {
@@ -570,7 +636,7 @@ impl Hub {
                     let _ = tx.send(HubEvent::Online(wv));
                     let _ = tx.send(HubEvent::Log(format!(
                         "{host} 已接入（{} 个槽位，Houdini {:?}）",
-                        slots, houdini
+                        want_slots, houdini
                     )));
                     // 把在跑的块交给引擎，让它把这些帧记成「远端已认领」
                     for r in &resume {
@@ -626,13 +692,13 @@ impl Hub {
                     let _ = tx.send(HubEvent::Log(format!(
                         "{host} 拒绝 {job} [{chunk}]：{why}"
                     )));
-                    // 让引擎把这块重新排队
+                    // 让引擎把这块重新排队（不是执行失败，不烧重试次数）
                     let _ = tx.send(HubEvent::Done {
                         job,
                         chunk,
                         worker: worker_id.unwrap_or(0),
                         host: host.clone(),
-                        kind: DoneKind::Fail,
+                        kind: DoneKind::Reject,
                         detail: format!("{host} 拒绝：{why}"),
                         boot_ms: 0,
                         frame_ms: 0,
@@ -780,10 +846,13 @@ impl Hub {
     }
 
     /// 取消某块（worker 会在当前帧结束后停）。
+    ///
+    /// 必须按 `inflight` 匹配，不能看 `w.job/w.chunk`：后者只记「最后一次派给它的块」。
+    /// 一台 2 槽机器同时跑两块时，取消先派出去的那块会一条消息都发不出去。
     pub fn cancel(&self, job: &str, chunk: &str) {
         let p = self.pool.lock().unwrap();
         for w in p.workers.iter().filter(|w| w.online) {
-            if w.job == job && w.chunk == chunk {
+            if w.inflight.iter().any(|(j, c)| j == job && c == chunk) {
                 write_msg(
                     &w.out,
                     &Msg::Cancel {
@@ -823,7 +892,9 @@ impl Hub {
         let seq = p.next_seq;
         if let Some(w) = p.workers.iter_mut().find(|w| w.id == id) {
             w.slots = slots;
+            let host = w.host.clone();
             write_msg(&w.out, &Msg::Slots { seq, slots });
+            p.desired.insert(host, slots);
         }
     }
 
@@ -1142,27 +1213,39 @@ fn serve_as_worker(
         },
     );
 
-    let cancel_flag = Arc::new(AtomicBool::new(false));
-    // 当前在跑的那块，取消时比对 (job, chunk)
+    // 每块一个取消标记。以前只有一个全局 flag 加一个「当前块」：2 槽机器上
+    // 第二块的 assign 会把第一块覆盖掉，取消先派出去的那块永远不生效。
+    let cancels: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    // 心跳只报一块（纯展示用），真正的取消按上面的表查
     let current: Arc<Mutex<(String, String)>> = Arc::new(Mutex::new((String::new(), String::new())));
     // 忙碌块数：assign 时 +1，执行线程退出时 -1
     let busy = Arc::new(AtomicU32::new(0));
 
     // 心跳线程
+    // 每次重连都会起一个新的心跳线程，断了要让它退出——否则跑几天之后
+    // 会积一堆线程一起往主控发 Beat。
+    let hb_stop = Arc::new(AtomicBool::new(false));
     {
         let link = link.clone();
         let cur = current.clone();
         let busy = busy.clone();
-        thread::spawn(move || loop {
-            thread::sleep(BEAT_EVERY);
-            let (j, c) = cur.lock().unwrap().clone();
-            link.send(&Msg::Beat {
-                busy: busy.load(Ordering::SeqCst),
-                job: j,
-                chunk: c,
-                frame: 0,
-                mem_mb: mem_mb(),
-            });
+        let stop = hb_stop.clone();
+        thread::spawn(move || {
+            while !stop.load(Ordering::SeqCst) {
+                thread::sleep(BEAT_EVERY);
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                let (j, c) = cur.lock().unwrap().clone();
+                link.send(&Msg::Beat {
+                    busy: busy.load(Ordering::SeqCst),
+                    job: j,
+                    chunk: c,
+                    frame: 0,
+                    mem_mb: mem_mb(),
+                });
+            }
         });
     }
 
@@ -1251,7 +1334,11 @@ fn serve_as_worker(
                     .lock()
                     .unwrap()
                     .insert((job.clone(), chunk.clone()), frames.clone());
-                cancel_flag.store(false, Ordering::SeqCst);
+                let cancel_flag = Arc::new(AtomicBool::new(false));
+                cancels
+                    .lock()
+                    .unwrap()
+                    .insert(chunk_key(&job, &chunk), cancel_flag.clone());
                 write_msg(
                     &out_tx,
                     &Msg::Accept {
@@ -1267,6 +1354,7 @@ fn serve_as_worker(
                 let busy2 = busy.clone();
                 let slots2 = slots.clone();
                 let running2 = running.clone();
+                let cancels2 = cancels.clone();
                 let hython = inst.hython.clone();
                 thread::spawn(move || {
                     let r = exec_chunk(
@@ -1288,6 +1376,8 @@ fn serve_as_worker(
                         boot_ms: r.boot_ms,
                         frame_ms: r.frame_ms,
                     });
+                    let key = chunk_key(&job, &chunk);
+                    cancels2.lock().unwrap().remove(&key);
                     running2.lock().unwrap().remove(&(job, chunk.clone()));
                     // 清掉当前块，让心跳不再报它
                     let mut c = cur.lock().unwrap();
@@ -1307,9 +1397,10 @@ fn serve_as_worker(
                 });
             }
             Msg::Cancel { job, chunk } => {
-                let cur = current.lock().unwrap();
-                if cur.0 == job && cur.1 == chunk {
-                    cancel_flag.store(true, Ordering::SeqCst);
+                // 按块查表：同一台机器上可能同时跑着好几块，取消哪块就停哪块
+                if let Some(flag) = cancels.lock().unwrap().get(&chunk_key(&job, &chunk)) {
+                    flag.store(true, Ordering::SeqCst);
+                    wlog(&format!("[HRQ worker] 收到取消：{job} [{chunk}]，当前帧结束后停"));
                 }
             }
             Msg::Slots { slots: n, .. } => {
@@ -1328,6 +1419,8 @@ fn serve_as_worker(
             _ => {}
         }
     }
+    // 连接结束：让这次连接的心跳线程退场（块还在跑的线程不受影响，它们用 Link）
+    hb_stop.store(true, Ordering::SeqCst);
     Ok(())
 }
 

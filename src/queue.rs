@@ -155,6 +155,12 @@ struct Rt {
     /// 记主机名而不是连接 id：worker 断线重连会拿到新 id，按 id 记的话「换机重试」
     /// 在它重连后立刻失效。
     avoid: HashSet<String>,
+    /// 被 worker 拒单（工程不可见 / 版本不对）的次数。拒单不是执行失败，
+    /// 不烧重试次数；但被拒太多次就说明这套机器都干不了，改由本机跑，
+    /// 否则会出现「派出去→被拒→退回→再派」的空转。
+    rejects: u32,
+    /// 这个任务不再走远端（连拒多次 / 远端显然干不了）
+    remote_off: bool,
     /// 跑过这个任务的机器名（本机也记）。纯展示用，卡片上那枚标签
     hosts: BTreeSet<String>,
 }
@@ -174,6 +180,8 @@ impl Rt {
             local: BTreeSet::new(),
             blocks: HashMap::new(),
             avoid: HashSet::new(),
+            rejects: 0,
+            remote_off: false,
             hosts: BTreeSet::new(),
         }
     }
@@ -326,6 +334,8 @@ fn run(rx: Receiver<Cmd>, evt: Sender<Event>, db: Db) {
                             r.message.clear();
                             // 上一轮拉黑的机器不作数了，新一轮重新给每台机会
                             r.avoid.clear();
+                            r.rejects = 0;
+                            r.remote_off = false;
                             r.hosts.clear();
                         }
                     }
@@ -340,17 +350,22 @@ fn run(rx: Receiver<Cmd>, evt: Sender<Event>, db: Db) {
                 Cmd::CancelAll => {
                     state = RunState::Idle;
                     for r in rt.iter_mut() {
+                        // 本地线程和远端块要各自通知：同一个任务可能一半在本机跑、
+                        // 一半在 worker 上，以前写成 else if，worker 那半会一直渲到底。
                         if r.running {
                             r.cancel.store(true, Ordering::SeqCst);
-                        } else if !r.blocks.is_empty() {
+                        }
+                        if !r.blocks.is_empty() {
                             // 帧已经派出去了，本地没有线程可控：通知 worker 收工
                             if let Some(h) = &hub {
                                 for chunk in r.blocks.keys() {
                                     h.cancel(&r.spec.id, chunk);
                                 }
                             }
-                            r.status = JobStatus::Canceled;
-                        } else if r.status == JobStatus::Queued {
+                            if !r.running {
+                                r.status = JobStatus::Canceled;
+                            }
+                        } else if !r.running && r.status == JobStatus::Queued {
                             r.status = JobStatus::Canceled;
                             db.save_job(&r.spec, 0, r.status, r.attempts);
                         }
@@ -361,15 +376,18 @@ fn run(rx: Receiver<Cmd>, evt: Sender<Event>, db: Db) {
                     if let Some(r) = rt.iter_mut().find(|r| r.spec.id == id) {
                         if r.running {
                             r.cancel.store(true, Ordering::SeqCst);
-                        } else if !r.blocks.is_empty() {
+                        }
+                        if !r.blocks.is_empty() {
                             if let Some(h) = &hub {
                                 for chunk in r.blocks.keys() {
                                     h.cancel(&id, chunk);
                                 }
                             }
-                            r.status = JobStatus::Canceled;
-                            db.save_job(&r.spec, 0, r.status, r.attempts);
-                        } else {
+                            if !r.running {
+                                r.status = JobStatus::Canceled;
+                                db.save_job(&r.spec, 0, r.status, r.attempts);
+                            }
+                        } else if !r.running {
                             r.status = JobStatus::Canceled;
                             db.save_job(&r.spec, 0, r.status, r.attempts);
                         }
@@ -390,6 +408,8 @@ fn run(rx: Receiver<Cmd>, evt: Sender<Event>, db: Db) {
                             r.message.clear();
                             r.done.clear();
                             r.avoid.clear();
+                            r.rejects = 0;
+                            r.remote_off = false;
                             r.hosts.clear();
                             db.clear_frames(&r.spec.id);
                             reset += 1;
@@ -594,13 +614,7 @@ fn run(rx: Receiver<Cmd>, evt: Sender<Event>, db: Db) {
                         }
                     }
                     // 被移除且已经停下的任务，从队列和库里一起清掉
-                    rt.retain(|r| {
-                        let drop = r.detached && !r.running;
-                        if drop {
-                            db.delete_job(&r.spec.id);
-                        }
-                        !drop
-                    });
+                    // （远端块也要等它交回，见下面的 sweep_detached）
                     changed = true;
                 }
                 Err(TryRecvError::Empty) => break,
@@ -673,6 +687,36 @@ fn run(rx: Receiver<Cmd>, evt: Sender<Event>, db: Db) {
                                         r.status = JobStatus::Canceled;
                                         r.message.clear();
                                         log(&evt, format!("[{}] 已取消（{host}）", title));
+                                        db.save_job(&r.spec, 0, r.status, r.attempts);
+                                    }
+                                    DoneKind::Reject => {
+                                        // 「这台机器干不了」不是执行失败：不烧重试次数，
+                                        // 帧已经退回池子，换台机器或交给本机。
+                                        // 但连拒多次就别再往远端派了（否则派出去→被拒→
+                                        // 退回→再派，空转且永远跑不完）。
+                                        r.rejects += 1;
+                                        let online = hub.as_ref().map(|h| h.online_count()).unwrap_or(0);
+                                        if r.rejects >= 2 + online.max(1) as u32 {
+                                            r.remote_off = true;
+                                        }
+                                        // 用户刚取消的不许被「拒单」重新拉回排队
+                                        if matches!(r.status, JobStatus::Queued | JobStatus::Running)
+                                        {
+                                            r.status = JobStatus::Queued;
+                                        }
+                                        let what = if detail.is_empty() {
+                                            "接不了，换机重试".to_string()
+                                        } else {
+                                            detail.clone()
+                                        };
+                                        r.message = what.clone();
+                                        log(
+                                            &evt,
+                                            format!(
+                                                "[{}] {} 接不了，重新排队：{}",
+                                                title, host, what
+                                            ),
+                                        );
                                         db.save_job(&r.spec, 0, r.status, r.attempts);
                                     }
                                     DoneKind::Preflight | DoneKind::Fail => {
@@ -808,6 +852,13 @@ fn run(rx: Receiver<Cmd>, evt: Sender<Event>, db: Db) {
         }
 
         // ── 调度 ──
+        // 从执行区移除、手上活也清空了的任务：连库一起删掉。远端块结束也要走到这里——
+        // 只在本地回报处清理的话，纯远端跑的任务会以「已取消」的卡片留在队列里，
+        // 下次启动又从库里冒出来。
+        if sweep_detached(&mut rt, &db) {
+            changed = true;
+        }
+
         if state == RunState::Running {
             // 帧都齐了的任务先收工（远端分片可能已经把最后一帧跑完）
             for r in rt.iter_mut() {
@@ -837,6 +888,7 @@ fn run(rx: Receiver<Cmd>, evt: Sender<Event>, db: Db) {
                     let shares = idle + free_local.max(1);
                     let Some(idx) = rt.iter().position(|r| {
                         !r.detached
+                            && !r.remote_off
                             && matches!(r.status, JobStatus::Queued | JobStatus::Running)
                             && !r.free_frames().is_empty()
                     }) else {
@@ -1005,6 +1057,20 @@ fn run(rx: Receiver<Cmd>, evt: Sender<Event>, db: Db) {
 
 fn log(evt: &Sender<Event>, msg: String) {
     let _ = evt.send(Event::Log(format!("{}  {}", pyproc::now_hms(), msg)));
+}
+
+/// 清掉「已从执行区移除、本地线程和远端块都结束」的任务（库也删）。
+/// 返回是否真的删了，用来决定要不要回推一次队列快照。
+fn sweep_detached(rt: &mut Vec<Rt>, db: &Db) -> bool {
+    let before = rt.len();
+    rt.retain(|r| {
+        let drop = r.detached && !r.running && r.blocks.is_empty();
+        if drop {
+            db.delete_job(&r.spec.id);
+        }
+        !drop
+    });
+    rt.len() != before
 }
 
 /// 队列卡片上那枚机器标签。卡片只有 260px 宽，多台时只报台数。

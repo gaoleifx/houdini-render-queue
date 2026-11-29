@@ -16,6 +16,10 @@ mod remote;
 mod snap;
 mod windrop;
 
+/// 真进程联调用例（起真的 worker 子进程，不需要装 Houdini）
+#[cfg(test)]
+mod live_tests;
+
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -1079,14 +1083,19 @@ use slint::private_unstable_api::re_exports as sk;
 const FONT_SIZE_LABELS: &[&str] = &["紧凑 100%", "标准 115%", "舒适 130%", "大号 145%"];
 const FONT_SCALES: &[f32] = &[1.0, 1.15, 1.3, 1.45];
 
-/// 字体落地：正文字体、等宽字体、字号倍率。所有字号在 UI 里都过 Fonts.size()。
+/// 字体落地：正文族与字号倍率。全界面（含路径、帧号、日志）都走这一个族，
+/// 所有字号在 UI 里都过 Fonts.size()。
+///
+/// 唯一的例外是「路径」：日文字体把 U+005C 画成「￥」，路径就成了 `Y:￥2026￥…`。
+/// 这时只给路径类文字换一个反斜杠正常的族（见 `fonts::path_family`），
+/// 正文族正常时两者相同，界面上仍然只有一个字体。
 fn apply_fonts(ui: &AppWindow, fams: &[fonts::Family], family_idx: usize, size_idx: usize) {
     let g = ui.global::<Fonts>();
     let fi = family_idx.min(fams.len().saturating_sub(1));
     let si = size_idx.min(FONT_SCALES.len() - 1);
     let body = fams.get(fi).map(|f| f.id.as_str()).unwrap_or("");
     g.set_body(body.into());
-    g.set_mono("Consolas".into());
+    g.set_path(fonts::path_family(body, fams).into());
     g.set_scale(FONT_SCALES[si]);
 }
 

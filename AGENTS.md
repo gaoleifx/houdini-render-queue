@@ -291,6 +291,13 @@ cargo build --release    # 产物 target/release/houdini-render-queue.exe
 2. **隔离状态库**：`APPDATA=<临时目录>`，可以随便灌假任务、随便重启，不动用户真实队列。
 3. **界面回归**：`--snapshot` 出图 + PIL 量像素。**`PostMessage` 伪造点击无效**（winit 不响应），真点击必须 `SetCursorPos` + `mouse_event`；弹层是独立窗口，`--snapshot` 抓不到，要用 `PrintWindow`。
 
+多机（局域网 worker）另有一层真进程回归，`cargo test live_` 五秒跑完：
+`src/live_tests.rs` 起**真的 worker 子进程**（同一个 exe 加 `--worker`），
+覆盖握手/派块/逐帧回报/落盘、拒单、2 槽取消、口令退出、主控重启接管、关闭多机、
+以及整个 `queue::Engine` 的切分与取消。依赖 `devtest/inst/22.0.429/bin/hython.bat`，
+缺就自动跳过。**改多机相关代码后必须跑它**——里面几条用例是照着真实踩过的 bug 写的，
+改回旧逻辑会立刻红。
+
 ---
 
 ## 8. 改代码前必须知道的坑

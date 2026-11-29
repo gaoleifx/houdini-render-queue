@@ -13,6 +13,9 @@
 __pycache__/
 *.pyc
 
+# devtest 下的截图产物（bmp_crop.py / shrink_bmp.py 的输出，看界面用的，不入库）
+/devtest/*.png
+
 # 本地工作记忆（.workbuddy 只放项目内的工作日志，不入库）
 /.workbuddy/
 

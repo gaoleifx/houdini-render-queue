@@ -21,8 +21,15 @@ pub fn db_path() -> PathBuf {
 
 impl Db {
     pub fn open() -> Result<Db, String> {
-        let path = db_path();
-        let conn = Connection::open(&path).map_err(|e| format!("打开数据库失败: {e}"))?;
+        Db::open_at(&db_path())
+    }
+
+    /// 指定路径打开（联调/单测用，避免碰真实 `%APPDATA%` 里的库）。
+    pub fn open_at(path: &std::path::Path) -> Result<Db, String> {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let conn = Connection::open(path).map_err(|e| format!("打开数据库失败: {e}"))?;
         let db = Db { conn };
         db.init().map_err(|e| format!("初始化数据库失败: {e}"))?;
         Ok(db)

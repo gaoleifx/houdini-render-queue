@@ -80,13 +80,15 @@ global Tone {
 }
 
 // ─────────────────────────────────────────────────────────────
-// 统一字体配置：Rust 侧从 meta 表读入，所有字号经 size() 缩放
+// 统一字体配置：Rust 侧从 meta 表读入。全界面只有一个字体族，字号经 size() 缩放；
+// 路径 / 帧号 / 日志等原先的等宽信道也跟随这里，想要等宽效果就在设置里选等宽字体。
 // ─────────────────────────────────────────────────────────────
 export global Fonts {
-    /// 正文字体；空串 = 系统默认
+    /// 正文字体；空串 = 系统默认。所有文字（含路径、帧号、日志）都用它
     in-out property <string> body: "";
-    /// 等宽字体（路径、帧号、日志）
-    in-out property <string> mono: "Consolas";
+    /// 路径专用的字族：正文族能把反斜杠画对时与 body 相同；
+    /// 日文字体把 U+005C 画成「￥」时，只给路径这类文字换一个正常的族
+    in-out property <string> path: "";
     /// 字号倍率
     in-out property <float> scale: 1.15;
 
@@ -95,10 +97,9 @@ export global Fonts {
     }
 }
 
-// 等宽小标签，用于面板头的拉丁标记（仪器铭牌感）
+// 面板头的小标签（仪器铭牌感：靠字号和字距，不靠换字族）
 component Tag inherits Text {
     in-out property <color> tint: Theme.text-3;
-    font-family: Fonts.mono;
     font-size: Fonts.size(10px);
     letter-spacing: 0.9px;
     color: root.tint;
@@ -425,7 +426,6 @@ component Field inherits Rectangle {
         vertical-alignment: center;
         horizontal-alignment: root.centered ? center : left;
         text: root.placeholder;
-        font-family: Fonts.mono;
         font-size: Fonts.size(11px);
         color: Theme.text-3;
         visible: ti.text == "";
@@ -437,7 +437,6 @@ component Field inherits Rectangle {
         height: parent.height;
         vertical-alignment: center;
         horizontal-alignment: root.centered ? center : left;
-        font-family: Fonts.mono;
         font-size: Fonts.size(11px);
         color: Theme.text;
         selection-background-color: Theme.select;
@@ -1027,7 +1026,6 @@ export component AppWindow inherits Window {
                                         Text {
                                             text: node.ntype;
                                             width: 108px;
-                                            font-family: Fonts.mono;
                                             font-size: Fonts.size(9px);
                                             color: Theme.text-2;
                                             vertical-alignment: center;
@@ -1168,7 +1166,6 @@ export component AppWindow inherits Window {
                                             if t.host != "" : Tag { text: t.host; tint: Theme.teal; }
                                             Text {
                                                 text: t.shot + " · " + t.category + " · " + t.range;
-                                                font-family: Fonts.mono;
                                                 font-size: Fonts.size(10px);
                                                 color: Theme.text-3;
                                                 horizontal-stretch: 1;
@@ -1184,7 +1181,6 @@ export component AppWindow inherits Window {
                                             }
                                             Text {
                                                 text: t.frames;
-                                                font-family: Fonts.mono;
                                                 font-size: Fonts.size(10px);
                                                 color: Theme.text-2;
                                             }
@@ -1247,9 +1243,10 @@ export component AppWindow inherits Window {
                                         // 不可断词算，会把 ScrollView 内容撑到 430+，布局再被居中右移
                                         width: log-body.width - 42px;
                                         text: root.log-text;
+                                        // 日志里全是路径，同样跟 path 字族走
+                                        font-family: Fonts.path;
                                         font-size: Fonts.size(10.5px);
                                         color: Theme.dark ? #a8a49b : #55534e;
-                                        font-family: Fonts.mono;
                                         wrap: word-wrap;
                                         horizontal-alignment: left;
                                         vertical-alignment: top;
@@ -1277,7 +1274,8 @@ export component AppWindow inherits Window {
                     Text {
                         text: root.status-hip == "" ? "未选择工程 · 拖入 hip 文件开始" : root.status-hip;
                         horizontal-stretch: 1;
-                        font-family: Fonts.mono;
+                        // 路径用 path 字族：正文选到日文字体时反斜杠会变「￥」
+                        font-family: Fonts.path;
                         font-size: Fonts.size(10.5px);
                         color: root.status-hip == "" ? Theme.text-3 : Theme.text-2;
                         vertical-alignment: center;
@@ -1286,7 +1284,6 @@ export component AppWindow inherits Window {
                     VRule { }
                     Text {
                         text: root.status-meta;
-                        font-family: Fonts.mono;
                         font-size: Fonts.size(10.5px);
                         color: Theme.text-3;
                         vertical-alignment: center;
