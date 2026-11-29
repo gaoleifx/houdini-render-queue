@@ -5,7 +5,7 @@ export { Palette }
 
 export struct Shot { name: string, sub: string, meta: string, tone: int }
 export struct OutNode { checked: bool, path: string, ntype: string, category: string, output: string, range: string, status: string, tone: int }
-export struct QTask { nid: string, title: string, shot: string, category: string, range: string, status: string, progress: int, frames: string, tone: int, host: string, seq: bool }
+export struct QTask { nid: string, title: string, shot: string, category: string, range: string, status: string, progress: int, frames: string, tone: int, host: string, seq: bool, owner: string, mine: bool }
 
 // 设备面板一行：一台参与渲染的机器（或本机自己的执行槽）。
 // id = 0 是本机（不可调槽位、不可停用）；can-edit 控制按钮是否可点（离线机器不能调）。
@@ -282,11 +282,14 @@ component MiniSel inherits Rectangle {
 component IconBtn inherits Rectangle {
     in property <string> glyph;
     in property <int> kind: 0;
+    /// 置灰且点不动（别人的任务不给取消用）
+    in property <bool> disabled: false;
     callback clicked();
     width: 17px;
     height: 17px;
     border-radius: 4px;
-    background: ta.has-hover ? (kind == 1 ? Theme.err-soft : Theme.hover) : transparent;
+    opacity: root.disabled ? 0.3 : 1;
+    background: !root.disabled && ta.has-hover ? (kind == 1 ? Theme.err-soft : Theme.hover) : transparent;
     Text {
         text: root.glyph;
         font-size: Fonts.size(11.5px);
@@ -298,7 +301,7 @@ component IconBtn inherits Rectangle {
     }
     ta := TouchArea {
         mouse-cursor: pointer;
-        clicked => { root.clicked(); }
+        clicked => { if (!root.disabled) { root.clicked(); } }
     }
 }
 
@@ -578,6 +581,9 @@ export component AppWindow inherits Window {
 
     // ── 多机执行 ──
     /// 设备面板开关
+    /// 操作端（连别人的调度中心）。并发/重试这类调度参数归对端，这里要藏掉
+    in-out property <bool> is-client: false;
+
     in-out property <bool> devices-open: false;
     /// 设备列表（本机槽位 + 已接入的 worker）
     in-out property <[Device]> devices;
@@ -733,18 +739,19 @@ export component AppWindow inherits Window {
 
                         Rectangle { horizontal-stretch: 1; }
 
-                        // 作业参数（并发 / 重试），与右侧按钮同宽同高
-                        Tag { text: "并发"; }
-                        MiniSel {
+                        // 作业参数（并发 / 重试），与右侧按钮同宽同高。
+                        // 操作端没有引擎，这两个数在它这里改不了什么——藏掉比置灰诚实
+                        if !root.is-client : Tag { text: "并发"; }
+                        if !root.is-client : MiniSel {
                             w: 64px;
                             options: root.concurrency-options;
                             index <=> root.concurrency-index;
                             picked(v) => { root.concurrency-changed(root.concurrency-values[v]); }
                         }
                         // 两组参数之间留一道呼吸缝，免得「并发 1 重试 2 次」读成一串
-                        Rectangle { width: 8px; height: 1px; }
-                        Tag { text: "重试"; }
-                        MiniSel {
+                        if !root.is-client : Rectangle { width: 8px; height: 1px; }
+                        if !root.is-client : Tag { text: "重试"; }
+                        if !root.is-client : MiniSel {
                             w: 64px;
                             options: root.retry-options;
                             index <=> root.retry-index;
@@ -1154,16 +1161,19 @@ export component AppWindow inherits Window {
                                                 overflow: elide;
                                                 vertical-alignment: center;
                                             }
-                                            // 排序箭头：到顶/到底时置灰
-                                            ArrowBtn { dir-up: true; can-move: i > 0; clicked => { root.task-up(t.nid); } }
-                                            ArrowBtn { dir-up: false; can-move: i + 1 < root.queue.length; clicked => { root.task-down(t.nid); } }
-                                            IconBtn { glyph: "×"; kind: 1; clicked => { root.task-cancel(t.nid); } }
+                                            // 排序箭头：到顶/到底时置灰；别人的任务也点不动——
+                                            // 顺序在调度中心那边，客户端只能动自己提交的那些
+                                            ArrowBtn { dir-up: true; can-move: t.mine && i > 0; clicked => { root.task-up(t.nid); } }
+                                            ArrowBtn { dir-up: false; can-move: t.mine && i + 1 < root.queue.length; clicked => { root.task-down(t.nid); } }
+                                            IconBtn { glyph: "×"; kind: t.mine ? 1 : 0; disabled: !t.mine; clicked => { root.task-cancel(t.nid); } }
                                             Badge { label: t.status; w: 42px; tone: t.tone; }
                                         }
                                         HorizontalLayout {
                                             spacing: 6px;
                                             // 执行机器：本机 / 单台机器名 / 「多机 N」
                                             if t.host != "" : Tag { text: t.host; tint: Theme.teal; }
+                                            // 别人提交的任务：标出来，别让人以为是自己排的
+                                            if t.owner != "" && !t.mine : Tag { text: "来自 " + t.owner; tint: Theme.accent; }
                                             Text {
                                                 text: t.shot + " · " + t.category + " · " + t.range;
                                                 font-size: Fonts.size(10px);

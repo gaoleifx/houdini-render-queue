@@ -199,6 +199,11 @@ impl Project {
 #[derive(Clone, Debug)]
 pub struct JobSpec {
     pub id: String,
+    /// 谁提交的（主机名）。空串 = 本机提交（单机模式，或调度中心自己在界面上加的）。
+    ///
+    /// 多操作端模式下客户端只能取消/移除 owner 是自己的任务，所以这个字段
+    /// 不能缺——缺了 B 机就能删掉 A 机的活。见 `docs/multi-client.md`。
+    pub owner: String,
     pub project_key: String,
     pub hip: PathBuf,
     pub hython: PathBuf,
@@ -229,7 +234,10 @@ impl JobSpec {
 }
 
 /// 引擎推给界面的任务快照
-#[derive(Clone, Debug, Default)]
+///
+/// 也要序列化：多操作端模式下它同时是「调度中心推给客户端的队列快照」，
+/// 客户端收到后原样喂进自己的 `Event::Queue`，界面代码不用知道数据从哪来。
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct JobView {
     pub id: String,
     pub key: String,
@@ -248,6 +256,16 @@ pub struct JobView {
     pub host: String,
     /// 顺序执行标记（界面上是「顺序 / 并行」切换）
     pub sequential: bool,
+    /// 提交者主机名。客户端据此判断「这条任务我能不能取消」。
+    /// 老数据没有这个字段，serde 默认成空串（视为调度中心自己的，客户端一律不许动）
+    #[serde(default)]
+    pub owner: String,
+    /// 帧集合的**规范写法**（`1052,1055-1056`）。
+    ///
+    /// `range` 是给人看的显示串（长了会截断），操作端要拿这一份回填自己的
+    /// 「帧范围」输入框，否则看到的范围和实际跑的范围会是两回事。
+    #[serde(default)]
+    pub spec_frames: String,
 }
 
 // ───────────────────────── 事件 ─────────────────────────
@@ -263,6 +281,13 @@ pub enum Event {
     Log(String),
     /// 设备面板：在线 worker 的快照
     Workers(Vec<crate::remote::WorkerView>),
+    /// 操作端与调度中心的连接状态（只在客户端模式下出现）。
+    /// `why` 非空时说明断在什么上（连接被拒 / 口令不对 / 对端没开多机）
+    Link {
+        connected: bool,
+        peer: String,
+        why: String,
+    },
     Analyzed {
         key: String,
         result: Result<AnalyzePayload, String>,

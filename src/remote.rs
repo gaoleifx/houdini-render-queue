@@ -47,6 +47,35 @@ pub const DEFAULT_PORT: u16 = 7878;
 /// 自动发现的广播端口。worker 用 `--connect auto` 时监听这个端口等主控点名。
 pub const DISCOVERY_PORT: u16 = 7877;
 
+/// 建监听 socket。
+///
+/// 为什么不用 `TcpListener::bind`：std 在 Windows 上会给监听 socket 打
+/// `SO_EXCLUSIVEADDRUSE`，于是这个端口只要还有 TIME_WAIT 记录（关多机 /
+/// 关程序时那些连接是主控主动关的，7878 会在 TIME_WAIT 里挂几分钟），
+/// 重新 bind 就报 AddrInUse，而且**连 SO_REUSEADDR 也救不回来**（WSAEACCES）。
+/// 用户看到的就是「关了多机再也开不起来」「程序关掉后一时打不开」。
+///
+/// 自己建 socket 并带上 reuse_address，这两个场景都干净了。
+fn listen(port: u16) -> std::io::Result<TcpListener> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let sock = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
+    sock.set_reuse_address(true)?;
+    sock.bind(&std::net::SocketAddr::from(([0, 0, 0, 0], port)).into())?;
+    sock.listen(128)?;
+    Ok(sock.into())
+}
+
+/// 关多机后把监听 socket 寄存在这里，端口一直由本进程持有。
+///
+/// 「关了再开」如果重新 bind，会撞上 TIME_WAIT：关的时候那些连接是**主控主动关**
+/// 的，本地 7878 要在 TIME_WAIT 里挂几分钟（Windows 默认 240 秒），这期间
+/// bind 直接报 AddrInUse——用户看到的就是「关了多机就再也开不起来」。
+/// 把 socket 留着、下次开多机直接复用，这条路就彻底绕开了。
+///
+/// （SO_REUSEADDR 在 Windows 上不行：std 建监听 socket 时带了
+/// SO_EXCLUSIVEADDRUSE，再设 reuse 会被拒 WSAEACCES。）
+static PARKED: Mutex<Option<(u16, TcpListener)>> = Mutex::new(None);
+
 /// 心跳间隔 / 判定离线阈值 / 广播间隔。
 const BEAT_EVERY: Duration = Duration::from_secs(5);
 const OFFLINE_AFTER: Duration = Duration::from_secs(15);
@@ -64,11 +93,25 @@ pub struct ResumeChunk {
     pub frames: Vec<i32>,
 }
 
+/// 连接角色。同一个端口同时接两种人，靠 `Hello.role` 分。
+///
+/// 默认 `Worker` 是为了向后兼容：老版本 worker 发的 Hello 没有这个字段，
+/// 反序列化后就是 Worker，行为与之前完全一致——**worker 机器不用升级**，
+/// 只有调度中心和操作端需要换新 exe。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    #[default]
+    Worker,
+    /// 操作端：有界面、能提交和取消，但不执行、不占槽位、不持有队列
+    Client,
+}
+
 /// 一行一个 JSON（NDJSON）。`t` 是消息类型，`seq` 只用于请求-应答配对。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum Msg {
-    /// worker → master：报到
+    /// worker / client → master：报到
     Hello {
         seq: u64,
         ver: u32,
@@ -81,6 +124,9 @@ pub enum Msg {
         /// 本机还在跑的块（断线重连 / 主控重启后重连时非空）
         #[serde(default)]
         resume: Vec<ResumeChunk>,
+        /// 谁来报到。缺省 = 老版本 worker
+        #[serde(default)]
+        role: Role,
     },
     /// master → worker：接受报到
     Welcome {
@@ -146,6 +192,132 @@ pub enum Msg {
         frame: i32,
         mem_mb: u64,
     },
+
+    // ── 操作端 ↔ 调度中心（docs/multi-client.md）──
+    /// master → client：接入成功，附一份全量快照
+    ClientWelcome {
+        seq: u64,
+        master: String,
+        proto: u32,
+        jobs: Vec<crate::model::JobView>,
+        #[serde(default)]
+        workers: Vec<WorkerView>,
+        /// 引擎是不是在跑（决定界面顶栏按钮的初始状态）
+        #[serde(default)]
+        running: bool,
+    },
+    /// client → master：提交任务。ord 由调度中心分配，客户端不能指定先后
+    SubmitJobs {
+        seq: u64,
+        jobs: Vec<JobSpecDto>,
+    },
+    /// client → master：取消（请求停止，当前帧跑完才退）
+    CancelJobs { seq: u64, ids: Vec<String> },
+    /// client → master：从队列里移除（记录一起删）
+    RemoveJobs { seq: u64, ids: Vec<String> },
+    /// client → master：改帧范围
+    SetFrames {
+        seq: u64,
+        id: String,
+        frames: String,
+    },
+    /// client → master：在队列里上移 / 下移（delta > 0 往后）
+    MoveJob { seq: u64, id: String, delta: i32 },
+    /// client → master：切分片策略（true = 顺序执行，整包只派一台机器）
+    SetSequential {
+        seq: u64,
+        id: String,
+        sequential: bool,
+    },
+    /// client → master：开始 / 暂停 / 全部重跑
+    QueueCtrl { seq: u64, action: String },
+    /// master → client：队列快照（节流推送）
+    Snapshot {
+        jobs: Vec<crate::model::JobView>,
+        #[serde(default)]
+        workers: Vec<WorkerView>,
+        #[serde(default)]
+        running: bool,
+    },
+    /// master → client：请求结果。`ok=false` 时 `why` 说明原因（越权 / 文件不可见…）
+    Ack {
+        seq: u64,
+        ok: bool,
+        #[serde(default)]
+        why: String,
+    },
+}
+
+/// 网络传输用的任务定义：`JobSpec` 里的 `PathBuf` 全部摊成字符串。
+///
+/// 两边的路径不需要一致——`hython` 是提交那台机器的路径，真正执行时
+/// worker 和调度中心都按 `houdini` 版本号自己找（`pick_install`）。
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct JobSpecDto {
+    pub id: String,
+    #[serde(default)]
+    pub owner: String,
+    #[serde(default)]
+    pub project_key: String,
+    pub hip: String,
+    #[serde(default)]
+    pub hython: String,
+    #[serde(default)]
+    pub houdini: String,
+    #[serde(default)]
+    pub shot: String,
+    pub node_path: String,
+    #[serde(default)]
+    pub node_type: String,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub output: String,
+    /// 帧集合的规范写法（`1052,1055-1060`）
+    pub frames: String,
+    #[serde(default)]
+    pub sequential: bool,
+}
+
+impl JobSpecDto {
+    pub fn of(spec: &crate::model::JobSpec) -> JobSpecDto {
+        JobSpecDto {
+            id: spec.id.clone(),
+            owner: spec.owner.clone(),
+            project_key: spec.project_key.clone(),
+            hip: spec.hip.to_string_lossy().to_string(),
+            hython: spec.hython.to_string_lossy().to_string(),
+            houdini: spec.houdini.clone(),
+            shot: spec.shot.clone(),
+            node_path: spec.node_path.clone(),
+            node_type: spec.node_type.clone(),
+            category: spec.category.as_str().to_string(),
+            output: spec.output.clone(),
+            frames: spec.frames.label(),
+            sequential: spec.sequential,
+        }
+    }
+
+    /// 转回引擎真正吃的结构。帧集合写坏了就返回 Err（不要把坏数据塞进队列）。
+    pub fn to_spec(&self) -> Result<crate::model::JobSpec, String> {
+        let frames = crate::frames::FrameSet::parse(&self.frames)
+            .map_err(|e| format!("{} 的帧集合无法解析（{}）：{:?}", self.id, self.frames, e))?;
+        Ok(crate::model::JobSpec {
+            id: self.id.clone(),
+            owner: self.owner.clone(),
+            project_key: self.project_key.clone(),
+            hip: PathBuf::from(&self.hip),
+            hython: PathBuf::from(&self.hython),
+            houdini: self.houdini.clone(),
+            shot: self.shot.clone(),
+            node_path: self.node_path.clone(),
+            node_type: self.node_type.clone(),
+            category: crate::model::Category::parse(&self.category),
+            output: self.output.clone(),
+            frames,
+            sequential: self.sequential,
+        })
+    }
 }
 
 impl Msg {
@@ -156,6 +328,18 @@ impl Msg {
 
 fn write_msg(out: &Sender<String>, m: &Msg) {
     let _ = out.send(m.to_line());
+}
+
+fn ack(out: &Sender<String>, seq: u64, ok: bool, why: String) {
+    write_msg(out, &Msg::Ack { seq, ok, why });
+}
+
+fn denied_note(n: usize) -> String {
+    if n == 0 {
+        String::new()
+    } else {
+        format!("{n} 条不是本机的，已跳过")
+    }
 }
 
 // ───────────────────────── master：Hub ─────────────────────────
@@ -225,8 +409,8 @@ impl DoneKind {
     }
 }
 
-/// 给界面看的 worker 快照。
-#[derive(Clone, Debug, Default)]
+/// 给界面看的 worker 快照。也随队列快照一起推给操作端（设备面板用）。
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct WorkerView {
     pub id: usize,
     pub host: String,
@@ -290,6 +474,32 @@ struct Pool {
     desired: HashMap<String, u32>,
 }
 
+/// 一条操作端连接。只收请求、只发快照——不占槽位、不进 worker 池、不参与调度。
+struct ClientConn {
+    host: String,
+    out: Sender<String>,
+    /// 原始连接。关多机时要主动掐断它——不然操作端那边一直显示「已连接」，
+    /// 提交的请求进了没人处理的黑洞，界面上还以为排上了
+    ctl: Option<TcpStream>,
+}
+
+/// 队列快照缓存：新客户端接入时先拿它当 Welcome，之后每 100ms 检查 dirty 推送。
+///
+/// 存在 Hub 里而不是每次向引擎要，是因为客户端连上来时引擎可能正忙在调度循环里，
+/// 为了一份快照卡住主控不值得。
+#[derive(Clone, Default)]
+struct Snap {
+    jobs: Vec<crate::model::JobView>,
+    workers: Vec<WorkerView>,
+    running: bool,
+    /// 自上次广播后有没有变过
+    dirty: bool,
+}
+
+/// 推给操作端的队列快照。太频繁会让小水管网段排队，所以只在 dirty 时发，
+/// 由后台线程按 100ms 合并——一次渲染任务几百帧，每帧一次全量 JSON 也吃不消。
+const SNAP_EVERY: Duration = Duration::from_millis(100);
+
 pub struct Hub {
     pool: Mutex<Pool>,
     tx: Sender<HubEvent>,
@@ -297,6 +507,13 @@ pub struct Hub {
     /// 接入口令。空串 = 不校验（只在内网调试时这么用）
     token: String,
     stop: Arc<AtomicBool>,
+    /// 在线操作端
+    clients: Mutex<Vec<ClientConn>>,
+    /// 最近一份队列快照
+    snap: Mutex<Snap>,
+    /// 引擎指令口。由引擎在 `Cmd::AttachHub` 时反向注入——Hub 不能自己造一个
+    /// Engine，只能借一条已经存在的通道，否则两边互相持有就成环了。
+    cmd: Mutex<Option<Sender<crate::queue::Cmd>>>,
 }
 
 impl Hub {
@@ -304,7 +521,11 @@ impl Hub {
     ///
     /// `token` 为空表示不校验口令（内网调试 / 单测）；界面里启动时会自动生成一个。
     pub fn start(port: u16, token: &str) -> std::io::Result<(Arc<Hub>, Receiver<HubEvent>)> {
-        let listener = TcpListener::bind(("0.0.0.0", port))?;
+        // 同端口的 socket 被上次「关闭多机」寄存着就直接拿来用，省掉 rebind
+        let listener = match PARKED.lock().unwrap().take() {
+            Some((p, l)) if p == port => l,
+            _ => listen(port)?,
+        };
         // 非阻塞 + 轮询：为了能在运行时被 UI 关掉（阻塞在 incoming() 里没有干净的退出方式）
         listener.set_nonblocking(true)?;
         let (tx, rx) = mpsc::channel::<HubEvent>();
@@ -319,6 +540,9 @@ impl Hub {
             port,
             token: token.to_string(),
             stop: stop.clone(),
+            clients: Mutex::new(Vec::new()),
+            snap: Mutex::new(Snap::default()),
+            cmd: Mutex::new(None),
         });
 
         // accept 循环
@@ -344,7 +568,8 @@ impl Hub {
                         Err(_) => thread::sleep(Duration::from_millis(200)),
                     }
                 }
-                drop(listener);
+                // 寄回去：丢掉的话端口要在 TIME_WAIT 里等几分钟才能再 bind
+                *PARKED.lock().unwrap() = Some((port, listener));
             });
         }
 
@@ -378,6 +603,38 @@ impl Hub {
                     drop(p);
                     if changed {
                         let _ = tx.send(HubEvent::Changed);
+                    }
+                }
+            });
+        }
+
+        // 快照广播：100ms 合并一次，只在 dirty 时序列化，没有操作端时零开销
+        {
+            let hub = hub.clone();
+            thread::spawn(move || {
+                while !hub.stop.load(Ordering::SeqCst) {
+                    thread::sleep(SNAP_EVERY);
+                    let snap = {
+                        let mut s = hub.snap.lock().unwrap();
+                        if !s.dirty {
+                            continue;
+                        }
+                        s.dirty = false;
+                        s.clone()
+                    };
+                    {
+                        if hub.clients.lock().unwrap().is_empty() {
+                            continue;
+                        }
+                    }
+                    let line = Msg::Snapshot {
+                        jobs: snap.jobs,
+                        workers: snap.workers,
+                        running: snap.running,
+                    }
+                    .to_line();
+                    for c in hub.clients.lock().unwrap().iter() {
+                        let _ = c.out.send(line.clone());
                     }
                 }
             });
@@ -487,6 +744,27 @@ impl Hub {
         }
         p.workers.clear();
         drop(p);
+        // 操作端也要断：不掐断的话它们一直显示「已连接 调度中心」，
+        // 而这边已经不听端口了，提交进去只会石沉大海
+        {
+            let cs = self.clients.lock().unwrap();
+            for c in cs.iter() {
+                if let Some(s) = &c.ctl {
+                    let _ = s.shutdown(std::net::Shutdown::Both);
+                }
+            }
+        }
+        self.clients.lock().unwrap().clear();
+        // 等 accept 线程把 listener 寄回来（轮询 60ms 一轮）。不等的话
+        // 「关闭 → 立刻开启」会在 bind 上撞车，而这时用户根本没做错什么
+        let deadline = Instant::now() + Duration::from_millis(600);
+        while Instant::now() < deadline {
+            let parked = PARKED.lock().unwrap().as_ref().map(|(p, _)| *p);
+            if parked == Some(self.port) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
         let _ = self.tx.send(HubEvent::Stopped);
         let _ = self.tx.send(HubEvent::Log("多机执行已关闭".into()));
         let _ = self.tx.send(HubEvent::Changed);
@@ -520,13 +798,23 @@ impl Hub {
 
         let mut worker_id: Option<usize> = None;
         let mut host = String::from("?");
-        let reader = BufReader::new(read_half);
-        for line in reader.lines() {
-            let Ok(line) = line else { break };
-            if line.trim().is_empty() {
+        // 手写 read_line 而不是 `for line in reader.lines()`：操作端在握手后要把
+        // 这同一个 reader 交给 serve_client 继续读，`lines()` 会把所有权吃掉。
+        let mut reader = BufReader::new(read_half);
+        let mut buf = String::new();
+        let mut client_hello: Option<(u64, String, u32, String)> = None;
+        loop {
+            buf.clear();
+            match reader.read_line(&mut buf) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(_) => break,
+            }
+            let line = buf.trim();
+            if line.is_empty() {
                 continue;
             }
-            let Ok(msg) = serde_json::from_str::<Msg>(&line) else {
+            let Ok(msg) = serde_json::from_str::<Msg>(line) else {
                 let _ = tx.send(HubEvent::Log(format!("收到无法解析的消息：{line}")));
                 continue;
             };
@@ -539,7 +827,14 @@ impl Hub {
                     houdini,
                     token,
                     resume,
+                    role,
                 } => {
+                    // 操作端走另一条路：不占槽位、不进 worker 池、不参与调度。
+                    // 版本和口令交给 serve_client 统一验，这里只把上下文递过去。
+                    if role == Role::Client {
+                        client_hello = Some((seq, h, ver, token));
+                        break;
+                    }
                     host = h;
                     if ver != PROTO {
                         let _ = tx.send(HubEvent::Log(format!(
@@ -781,6 +1076,11 @@ impl Hub {
             }
         }
 
+        // 操作端：把这条连接连同 reader 一起交出去，后面走请求 / 快照推送循环
+        if let Some((seq, chost, ver, token)) = client_hello {
+            return self.serve_client(reader, out_tx, seq, chost, ver, token, tx);
+        }
+
         // 连接断了
         if let Some(id) = worker_id {
             let mut p = self.pool.lock().unwrap();
@@ -798,6 +1098,284 @@ impl Hub {
             drop(p);
             let _ = tx.send(HubEvent::Changed);
         }
+    }
+
+    /// 引擎挂上来时注入指令口（`Cmd::AttachHub` 里调）。
+    pub fn set_cmd(&self, tx: Sender<crate::queue::Cmd>) {
+        *self.cmd.lock().unwrap() = Some(tx);
+    }
+
+    /// 更新队列快照缓存。界面每收到一次 `Event::Queue` 调一次即可，
+    /// 真正的广播由后台线程按 100ms 合并——几百帧的任务每帧都推一次全量
+    /// JSON 会把网段塞满，而人眼也看不出 100ms 内的差别。
+    pub fn push_snapshot(&self, jobs: &[crate::model::JobView], running: bool) {
+        let mut s = self.snap.lock().unwrap();
+        if s.running != running {
+            s.dirty = true;
+        }
+        s.running = running;
+        s.jobs.clear();
+        s.jobs.extend_from_slice(jobs);
+        s.dirty = true;
+    }
+
+    /// 设备面板变化（在线 / 槽位 / 忙数）也要让操作端看到。
+    pub fn push_workers(&self, ws: Vec<WorkerView>) {
+        let mut s = self.snap.lock().unwrap();
+        s.workers = ws;
+        s.dirty = true;
+    }
+
+    pub fn client_count(&self) -> usize {
+        self.clients.lock().unwrap().len()
+    }
+
+    /// 这条任务是不是 `host` 提交的。
+    ///
+    /// 老数据的 owner 是空串（没有这个字段的时代存的），只有调度中心能动；
+    /// 客户端一律不许碰别人的任务——否则 B 机能删掉 A 机半夜提交的活。
+    fn owned_by(&self, host: &str, id: &str) -> bool {
+        let s = self.snap.lock().unwrap();
+        s.jobs
+            .iter()
+            .find(|j| j.id == id)
+            .map(|j| !j.owner.is_empty() && j.owner == host)
+            .unwrap_or(false)
+    }
+
+    fn cmd_tx(&self) -> Option<Sender<crate::queue::Cmd>> {
+        self.cmd.lock().unwrap().clone()
+    }
+
+    /// 操作端连接：验身份 → 登记 → 发全量快照 → 循环收请求。
+    ///
+    /// 与 worker 的区别：不占槽位、不进池子、不接 `Assign`。它就是「远端的一块
+    /// 屏幕加一组按钮」，队列状态仍由这台机器的引擎独占持有（只有一处在写库）。
+    fn serve_client(
+        self: Arc<Self>,
+        mut reader: BufReader<TcpStream>,
+        out_tx: Sender<String>,
+        seq: u64,
+        host: String,
+        ver: u32,
+        token: String,
+        tx: Sender<HubEvent>,
+    ) {
+        if ver != PROTO {
+            write_msg(
+                &out_tx,
+                &Msg::Denied {
+                    seq,
+                    why: format!("协议版本 {ver} ≠ {PROTO}，两端 exe 要同版本"),
+                },
+            );
+            thread::sleep(Duration::from_millis(150));
+            return;
+        }
+        if !self.token.is_empty() && token != self.token {
+            write_msg(
+                &out_tx,
+                &Msg::Denied {
+                    seq,
+                    why: "口令不对，看调度中心设备面板里的 token".into(),
+                },
+            );
+            thread::sleep(Duration::from_millis(150));
+            return;
+        }
+
+        // 同一台机器重连：先把旧连接顶掉，否则每断一次就多一条，快照会发两遍
+        {
+            let mut cs = self.clients.lock().unwrap();
+            cs.retain(|c| c.host != host);
+            cs.push(ClientConn {
+                host: host.clone(),
+                out: out_tx.clone(),
+                ctl: reader.get_ref().try_clone().ok(),
+            });
+        }
+        {
+            let s = self.snap.lock().unwrap();
+            write_msg(
+                &out_tx,
+                &Msg::ClientWelcome {
+                    seq,
+                    master: host_of_me(),
+                    proto: PROTO,
+                    jobs: s.jobs.clone(),
+                    workers: s.workers.clone(),
+                    running: s.running,
+                },
+            );
+        }
+        let _ = tx.send(HubEvent::Log(format!("{host} 以操作端接入")));
+        let _ = tx.send(HubEvent::Changed);
+
+        let mut buf = String::new();
+        loop {
+            buf.clear();
+            match reader.read_line(&mut buf) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(_) => break,
+            }
+            let line = buf.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let Ok(msg) = serde_json::from_str::<Msg>(line) else {
+                continue;
+            };
+            match msg {
+                Msg::SubmitJobs { seq, jobs } => {
+                    let mut specs = Vec::with_capacity(jobs.len());
+                    let mut bad: Vec<String> = Vec::new();
+                    for d in jobs {
+                        match d.to_spec() {
+                            Ok(mut sp) => {
+                                // owner 由服务端盖章，不信客户端自报——否则改个字段
+                                // 就能冒充别人提交，取消权限就形同虚设
+                                sp.owner = host.clone();
+                                specs.push(sp);
+                            }
+                            Err(e) => bad.push(e),
+                        }
+                    }
+                    if specs.is_empty() {
+                        ack(&out_tx, seq, false, bad.join("；"));
+                        continue;
+                    }
+                    let n = specs.len();
+                    match self.cmd_tx() {
+                        Some(c) => {
+                            let _ = c.send(crate::queue::Cmd::SubmitJobs(specs));
+                            ack(
+                                &out_tx,
+                                seq,
+                                true,
+                                if bad.is_empty() {
+                                    String::new()
+                                } else {
+                                    bad.join("；")
+                                },
+                            );
+                            let _ = tx.send(HubEvent::Log(format!("{host} 提交了 {n} 个任务")));
+                        }
+                        None => ack(&out_tx, seq, false, "调度中心引擎未就绪".into()),
+                    }
+                }
+                Msg::CancelJobs { seq, ids } => {
+                    let (mine, denied) = self.split_by_owner(&host, ids);
+                    if mine.is_empty() {
+                        ack(
+                            &out_tx,
+                            seq,
+                            false,
+                            "这些都是别的机器提交的，只能由提交者取消".into(),
+                        );
+                        continue;
+                    }
+                    if let Some(c) = self.cmd_tx() {
+                        let _ = c.send(crate::queue::Cmd::CancelJobs(mine));
+                    }
+                    ack(&out_tx, seq, true, denied_note(denied.len()));
+                }
+                Msg::RemoveJobs { seq, ids } => {
+                    let (mine, denied) = self.split_by_owner(&host, ids);
+                    if mine.is_empty() {
+                        ack(
+                            &out_tx,
+                            seq,
+                            false,
+                            "这些都是别的机器提交的，只能由提交者移除".into(),
+                        );
+                        continue;
+                    }
+                    if let Some(c) = self.cmd_tx() {
+                        let _ = c.send(crate::queue::Cmd::RemoveJobs(mine));
+                    }
+                    ack(&out_tx, seq, true, denied_note(denied.len()));
+                }
+                Msg::SetFrames { seq, id, frames } => {
+                    if !self.owned_by(&host, &id) {
+                        ack(&out_tx, seq, false, "不是本机提交的任务".into());
+                        continue;
+                    }
+                    if crate::frames::FrameSet::parse(&frames).is_err() {
+                        ack(&out_tx, seq, false, format!("帧集合写坏了：{frames}"));
+                        continue;
+                    }
+                    if let Some(c) = self.cmd_tx() {
+                        let _ = c.send(crate::queue::Cmd::SetJobFrames(id, frames));
+                    }
+                    ack(&out_tx, seq, true, String::new());
+                }
+                Msg::MoveJob { seq, id, delta } => {
+                    if !self.owned_by(&host, &id) {
+                        ack(&out_tx, seq, false, "不是本机提交的任务".into());
+                        continue;
+                    }
+                    if let Some(c) = self.cmd_tx() {
+                        let _ = c.send(crate::queue::Cmd::MoveJob(id, delta));
+                    }
+                    ack(&out_tx, seq, true, String::new());
+                }
+                Msg::SetSequential {
+                    seq,
+                    id,
+                    sequential,
+                } => {
+                    if !self.owned_by(&host, &id) {
+                        ack(&out_tx, seq, false, "不是本机提交的任务".into());
+                        continue;
+                    }
+                    if let Some(c) = self.cmd_tx() {
+                        let _ = c.send(crate::queue::Cmd::SetJobSequential(id, sequential));
+                    }
+                    ack(&out_tx, seq, true, String::new());
+                }
+                Msg::QueueCtrl { seq, action } => {
+                    let cmd = match action.as_str() {
+                        "start" => crate::queue::Cmd::Start,
+                        "pause" => crate::queue::Cmd::Pause,
+                        "restart" => crate::queue::Cmd::RestartAll,
+                        other => {
+                            ack(&out_tx, seq, false, format!("不认识的操作：{other}"));
+                            continue;
+                        }
+                    };
+                    match self.cmd_tx() {
+                        Some(c) => {
+                            let _ = c.send(cmd);
+                            ack(&out_tx, seq, true, String::new());
+                            let _ = tx.send(HubEvent::Log(format!("{host} 点了「{action}」")));
+                        }
+                        None => ack(&out_tx, seq, false, "调度中心引擎未就绪".into()),
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        self.clients.lock().unwrap().retain(|c| c.host != host);
+        let _ = tx.send(HubEvent::Log(format!("{host} 操作端断开")));
+        let _ = tx.send(HubEvent::Changed);
+    }
+
+    /// 把 id 分成「本机的」和「不是本机的」，顺带丢掉快照里已经不存在的。
+    fn split_by_owner(&self, host: &str, ids: Vec<String>) -> (Vec<String>, Vec<String>) {
+        let s = self.snap.lock().unwrap();
+        let mut mine = Vec::new();
+        let mut denied = Vec::new();
+        for id in ids {
+            match s.jobs.iter().find(|j| j.id == id) {
+                Some(j) if !j.owner.is_empty() && j.owner == host => mine.push(id),
+                Some(_) => denied.push(id),
+                // 快照里没有：可能刚被移除。不报错，当成功处理（幂等）
+                None => {}
+            }
+        }
+        (mine, denied)
     }
 
     /// 找一个能接活的 worker 并立即把 assign 推过去。
@@ -964,7 +1542,7 @@ pub fn chunk_key(job: &str, chunk: &str) -> String {
     format!("{job}#{chunk}")
 }
 
-fn host_of_me() -> String {
+pub fn host_of_me() -> String {
     std::env::var("COMPUTERNAME").unwrap_or_else(|_| "master".into())
 }
 
@@ -1210,6 +1788,7 @@ fn serve_as_worker(
             houdini: vers,
             token: token.to_string(),
             resume,
+            role: Role::Worker,
         },
     );
 
@@ -1736,6 +2315,7 @@ mod tests {
                 chunk: "1-10".into(),
                 frames: (1..=10).collect(),
             }],
+            role: Role::Worker,
         };
         let back: Msg = serde_json::from_str(&m.to_line()).unwrap();
         match back {
@@ -1821,6 +2401,7 @@ mod tests {
                 houdini: vec!["21.0.596".into()],
                 token,
                 resume: Vec::new(),
+                role: Role::Worker,
             };
             let _ = writeln!(w, "{}", hello.to_line());
             let _ = w.flush();
@@ -1929,6 +2510,7 @@ mod tests {
                 slots: 1,
                 houdini: vec![],
                 token: String::new(),
+                role: Role::Worker,
                 resume: vec![ResumeChunk {
                     job: "j1".into(),
                     chunk: "1-40".into(),

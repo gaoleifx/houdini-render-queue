@@ -8,6 +8,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::db::Db;
+use crate::houdini;
 use crate::model::*;
 use crate::pyproc;
 use crate::remote::{AssignReq, DoneKind, Hub, HubEvent};
@@ -41,6 +42,21 @@ pub enum Cmd {
     WorkerPause(usize, bool),
     /// 切某个任务的分片策略：true = 顺序执行（整包派一台）
     SetJobSequential(String, bool),
+
+    // ── 来自操作端（多机客户端）的请求，由 Hub::serve_client 转发 ──
+    /// 追加任务到队尾。ord 由引擎按现有顺序往后排，客户端不能插队。
+    ///
+    /// 与 `SetJobs` 的区别：那个是「整表替换」（界面增删节点时用），
+    /// 这个是「往现有队列尾巴上加几条」，不会动已经在跑的任务。
+    SubmitJobs(Vec<JobSpec>),
+    /// 客服端请求取消（引擎侧还要再验一次 owner）
+    CancelJobs(Vec<String>),
+    /// 客户端请求移除
+    RemoveJobs(Vec<String>),
+    /// 改帧范围（`1052,1055-1060`）
+    SetJobFrames(String, String),
+    /// 在队列里移动（正数往后）
+    MoveJob(String, i32),
     Shutdown,
 }
 
@@ -205,6 +221,7 @@ impl Rt {
     }
 }
 
+#[derive(Clone)]
 pub struct Engine {
     tx: Sender<Cmd>,
 }
@@ -212,7 +229,10 @@ pub struct Engine {
 impl Engine {
     pub fn spawn(evt: Sender<Event>, db: Db) -> Engine {
         let (tx, rx) = mpsc::channel();
-        thread::spawn(move || run(rx, evt, db));
+        // run 里也要一份 tx：Hub 挂上来时它得有一个往引擎投指令的出口
+        // （操作端的提交 / 取消都从那里进来），否则 Hub 只能自己握着 Engine，成环
+        let tx2 = tx.clone();
+        thread::spawn(move || run(rx, evt, db, tx2));
         Engine { tx }
     }
 
@@ -228,7 +248,7 @@ impl Engine {
 
 // ───────────────────────── 主循环 ─────────────────────────
 
-fn run(rx: Receiver<Cmd>, evt: Sender<Event>, db: Db) {
+fn run(rx: Receiver<Cmd>, evt: Sender<Event>, db: Db, cmd_tx: Sender<Cmd>) {
     let mut rt: Vec<Rt> = Vec::new();
     let mut done_cache = db.load_done_frames();
     for (spec, status, attempts) in db.load_jobs() {
@@ -367,7 +387,7 @@ fn run(rx: Receiver<Cmd>, evt: Sender<Event>, db: Db) {
                             }
                         } else if !r.running && r.status == JobStatus::Queued {
                             r.status = JobStatus::Canceled;
-                            db.save_job(&r.spec, 0, r.status, r.attempts);
+                            db.update_job_status(&r.spec, r.status, r.attempts);
                         }
                     }
                     log(&evt, "已取消队列（正在跑的任务会在当前帧结束后停止）".into());
@@ -385,11 +405,11 @@ fn run(rx: Receiver<Cmd>, evt: Sender<Event>, db: Db) {
                             }
                             if !r.running {
                                 r.status = JobStatus::Canceled;
-                                db.save_job(&r.spec, 0, r.status, r.attempts);
+                                db.update_job_status(&r.spec, r.status, r.attempts);
                             }
                         } else if !r.running {
                             r.status = JobStatus::Canceled;
-                            db.save_job(&r.spec, 0, r.status, r.attempts);
+                            db.update_job_status(&r.spec, r.status, r.attempts);
                         }
                     }
                 }
@@ -437,6 +457,9 @@ fn run(rx: Receiver<Cmd>, evt: Sender<Event>, db: Db) {
                 Cmd::SetConcurrency(n) => concurrency = n.max(1),
                 Cmd::SetRetries(n) => max_retries = n,
                 Cmd::AttachHub(h, hrx) => {
+                    // 操作端的请求要变成这里面的指令，Hub 需要一个出口。
+                    // 不这么做就只能让 Hub 自己持有 Engine，两边互相持有会成环。
+                    h.set_cmd(cmd_tx.clone());
                     let n = h.online_count();
                     let _ = evt.send(Event::Workers(h.views()));
                     hub = Some(h);
@@ -526,6 +549,199 @@ fn run(rx: Receiver<Cmd>, evt: Sender<Event>, db: Db) {
                     }
                     let _ = evt.send(Event::Queue(snapshot(&rt)));
                 }
+                Cmd::SubmitJobs(specs) => {
+                    // 从操作端来的任务一律排到队尾：ord 就是 rt 的下标，
+                    // 谁先提交谁先跑，客户端不能插队（要插队得自己上移）。
+                    let mut added = 0usize;
+                    let mut dup = 0usize;
+                    let mut blind = 0usize;
+                    // 客户端带来的 hython 是**它本机**的路径，这台机器上多半没有。
+                    // 按版本号在本机重新找一次；找不到就把话说在卡片上——worker 那边
+                    // 有对应版本的话仍然能跑，只有本机执行会受影响。
+                    let mut insts: Option<Vec<houdini::HoudiniInstall>> = None;
+                    for mut spec in specs {
+                        let id = spec.id.clone();
+                        if rt.iter().any(|r| r.spec.id == id) {
+                            dup += 1;
+                            continue;
+                        }
+                        // 本机看不到 hip 也照样入队（文件可能待会儿才放到位），
+                        // 但把话写在卡片上——不然它会一路被 worker 拒绝、原地打转
+                        let visible = spec.hip.exists();
+                        if !visible {
+                            blind += 1;
+                        }
+                        let mut no_hython = false;
+                        if !spec.hython.exists() {
+                            let list = insts.get_or_insert_with(houdini::detect_installs);
+                            match list.iter().find(|i| i.version == spec.houdini) {
+                                Some(i) => spec.hython = i.hython.clone(),
+                                None => no_hython = true,
+                            }
+                        }
+                        let done = done_cache.remove(&id).unwrap_or_default();
+                        let mut r = Rt::new(spec, JobStatus::Queued, 0, done);
+                        if !visible {
+                            r.message = format!(
+                                "本机看不到 {}，派给别的机器也会被拒绝",
+                                r.spec.hip.display()
+                            );
+                        } else if no_hython {
+                            r.message = format!(
+                                "本机没有 Houdini {}，只能派给装了它的机器",
+                                r.spec.houdini
+                            );
+                        }
+                        rt.push(r);
+                        added += 1;
+                    }
+                    if added > 0 {
+                        let batch: Vec<(&JobSpec, i64, JobStatus, u32)> = rt
+                            .iter()
+                            .enumerate()
+                            .map(|(i, r)| (&r.spec, i as i64, r.status, r.attempts))
+                            .collect();
+                        db.save_jobs(&batch);
+                        let _ = evt.send(Event::Queue(snapshot(&rt)));
+                        log(&evt, format!("收到 {added} 个新任务，已排到队尾"));
+                    }
+                    if dup > 0 {
+                        log(&evt, format!("{dup} 个任务是重复提交（同一节点），已忽略"));
+                    }
+                    if blind > 0 {
+                        log(
+                            &evt,
+                            format!("注意：{blind} 个任务的 hip 在本机看不到，等文件到位再开始"),
+                        );
+                    }
+                }
+                Cmd::CancelJobs(ids) => {
+                    let mut touched = 0usize;
+                    let mut gone = 0usize;
+                    for id in ids {
+                        let Some(r) = rt.iter_mut().find(|r| r.spec.id == id) else {
+                            gone += 1; // 已经被移除了，当成功处理（幂等）
+                            continue;
+                        };
+                        // 本地线程和远端块要各自停：同一个任务可能一半在本机、
+                        // 一半在 worker 上，只停一边等于没停
+                        if r.running {
+                            r.cancel.store(true, Ordering::SeqCst);
+                        }
+                        if !r.blocks.is_empty() {
+                            if let Some(h) = &hub {
+                                for chunk in r.blocks.keys() {
+                                    h.cancel(&id, chunk);
+                                }
+                            }
+                            if !r.running {
+                                r.status = JobStatus::Canceled;
+                            }
+                        } else if !r.running {
+                            r.status = JobStatus::Canceled;
+                        }
+                        touched += 1;
+                    }
+                    let batch: Vec<(&JobSpec, i64, JobStatus, u32)> = rt
+                        .iter()
+                        .enumerate()
+                        .map(|(i, r)| (&r.spec, i as i64, r.status, r.attempts))
+                        .collect();
+                    db.save_jobs(&batch);
+                    if touched > 0 {
+                        let _ = evt.send(Event::Queue(snapshot(&rt)));
+                        log(
+                            &evt,
+                            format!("已取消 {touched} 个任务（正在跑的在当前帧结束后停）"),
+                        );
+                    }
+                    if gone > 0 {
+                        log(&evt, format!("{gone} 个任务已经不在队列里了"));
+                    }
+                }
+                Cmd::RemoveJobs(ids) => {
+                    if ids.is_empty() {
+                        continue;
+                    }
+                    // 与界面「✕」走同一套语义：还在跑的标 detached（结束后自己清），
+                    // 其余连库一起删
+                    let mut next: Vec<Rt> = Vec::new();
+                    let mut going: Vec<Rt> = Vec::new();
+                    for r in rt.drain(..) {
+                        if ids.iter().any(|id| id == &r.spec.id) {
+                            going.push(r);
+                        } else {
+                            next.push(r);
+                        }
+                    }
+                    let mut removed = 0usize;
+                    let mut deferred = 0usize;
+                    for mut r in going {
+                        let id = r.spec.id.clone();
+                        if r.running || !r.blocks.is_empty() {
+                            r.detached = true;
+                            r.cancel.store(true, Ordering::SeqCst);
+                            if let Some(h) = &hub {
+                                for chunk in r.blocks.keys() {
+                                    h.cancel(&id, chunk);
+                                }
+                            }
+                            next.push(r);
+                            deferred += 1;
+                        } else {
+                            db.delete_job(&id);
+                            removed += 1;
+                        }
+                    }
+                    rt = next;
+                    let batch: Vec<(&JobSpec, i64, JobStatus, u32)> = rt
+                        .iter()
+                        .enumerate()
+                        .map(|(i, r)| (&r.spec, i as i64, r.status, r.attempts))
+                        .collect();
+                    db.save_jobs(&batch);
+                    let _ = evt.send(Event::Queue(snapshot(&rt)));
+                    if removed > 0 || deferred > 0 {
+                        log(
+                            &evt,
+                            format!("已移除 {removed} 个任务（{deferred} 个在跑，结束后自动清掉）"),
+                        );
+                    }
+                }
+                Cmd::SetJobFrames(id, frames) => {
+                    let Ok(fs) = crate::frames::FrameSet::parse(&frames) else {
+                        log(&evt, format!("帧范围写坏了，没改：{frames}"));
+                        continue;
+                    };
+                    let mut shown = String::new();
+                    if let Some(i) = rt.iter().position(|r| r.spec.id == id) {
+                        rt[i].spec.frames = fs;
+                        shown = rt[i].spec.frames.label();
+                        db.save_job(&rt[i].spec, i as i64, rt[i].status, rt[i].attempts);
+                    }
+                    if !shown.is_empty() {
+                        let _ = evt.send(Event::Queue(snapshot(&rt)));
+                        log(&evt, format!("[{id}] 帧范围改为 {shown}"));
+                    }
+                }
+                Cmd::MoveJob(id, delta) => {
+                    let Some(i) = rt.iter().position(|r| r.spec.id == id) else {
+                        continue;
+                    };
+                    let last = rt.len().saturating_sub(1) as i32;
+                    let j = (i as i32 + delta).clamp(0, last) as usize;
+                    if j != i {
+                        let r = rt.remove(i);
+                        rt.insert(j, r);
+                        let batch: Vec<(&JobSpec, i64, JobStatus, u32)> = rt
+                            .iter()
+                            .enumerate()
+                            .map(|(k, r)| (&r.spec, k as i64, r.status, r.attempts))
+                            .collect();
+                        db.save_jobs(&batch);
+                        let _ = evt.send(Event::Queue(snapshot(&rt)));
+                    }
+                }
             }
         }
 
@@ -610,7 +826,7 @@ fn run(rx: Receiver<Cmd>, evt: Sender<Event>, db: Db) {
                                     }
                                 }
                             }
-                            db.save_job(&r.spec, 0, r.status, r.attempts);
+                            db.update_job_status(&r.spec, r.status, r.attempts);
                         }
                     }
                     // 被移除且已经停下的任务，从队列和库里一起清掉
@@ -680,14 +896,14 @@ fn run(rx: Receiver<Cmd>, evt: Sender<Event>, db: Db) {
                                                     host
                                                 ),
                                             );
-                                            db.save_job(&r.spec, 0, r.status, r.attempts);
+                                            db.update_job_status(&r.spec, r.status, r.attempts);
                                         }
                                     }
                                     DoneKind::Canceled => {
                                         r.status = JobStatus::Canceled;
                                         r.message.clear();
                                         log(&evt, format!("[{}] 已取消（{host}）", title));
-                                        db.save_job(&r.spec, 0, r.status, r.attempts);
+                                        db.update_job_status(&r.spec, r.status, r.attempts);
                                     }
                                     DoneKind::Reject => {
                                         // 「这台机器干不了」不是执行失败：不烧重试次数，
@@ -717,7 +933,7 @@ fn run(rx: Receiver<Cmd>, evt: Sender<Event>, db: Db) {
                                                 title, host, what
                                             ),
                                         );
-                                        db.save_job(&r.spec, 0, r.status, r.attempts);
+                                        db.update_job_status(&r.spec, r.status, r.attempts);
                                     }
                                     DoneKind::Preflight | DoneKind::Fail => {
                                         r.attempts += 1;
@@ -746,7 +962,7 @@ fn run(rx: Receiver<Cmd>, evt: Sender<Event>, db: Db) {
                                             r.message = what.clone();
                                             log(&evt, format!("[{}] 失败：{}", title, what));
                                         }
-                                        db.save_job(&r.spec, 0, r.status, r.attempts);
+                                        db.update_job_status(&r.spec, r.status, r.attempts);
                                     }
                                 }
                             }
@@ -1165,6 +1381,8 @@ fn snapshot(rt: &[Rt]) -> Vec<JobView> {
                 message: r.message.clone(),
                 host: host_label(&r.hosts),
                 sequential: r.spec.sequential,
+                spec_frames: r.spec.frames.label(),
+                owner: r.spec.owner.clone(),
             }
         })
         .collect()
@@ -1421,6 +1639,7 @@ mod tests {
     fn spec(output: &str, sequential: bool) -> JobSpec {
         JobSpec {
             id: "k::/out/render".into(),
+            owner: String::new(),
             project_key: "k".into(),
             hip: "P://sh010.hip".into(),
             hython: "hython.exe".into(),

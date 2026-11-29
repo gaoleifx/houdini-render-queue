@@ -5,6 +5,7 @@
 slint::include_modules!();
 
 mod analyze;
+mod client;
 mod db;
 mod fonts;
 mod frames;
@@ -39,6 +40,85 @@ use queue::{Cmd, Engine};
 
 // ───────────────────────── 应用状态 ─────────────────────────
 
+/// 界面的下家：要么是本机的引擎，要么是别处的调度中心。
+///
+/// 做这层抽象不是为了「将来好扩展」，是因为操作端根本不该有引擎——
+/// 队列的写者只有一个（调度中心），操作端连库都不碰。界面只需要
+/// 「提交/取消/开始」这些**意图**，怎么落地由后端决定。
+#[derive(Clone)]
+enum Backend {
+    /// 本机既当界面又当引擎（默认形态，行为与以前完全一致）
+    Local(Engine),
+    /// 操作端：所有写操作都是请求，排队与执行都在对端
+    Net(Arc<client::Client>),
+}
+
+impl Backend {
+    fn send(&self, cmd: Cmd) {
+        let Backend::Net(c) = self else {
+            if let Backend::Local(e) = self {
+                e.send(cmd);
+            }
+            return;
+        };
+        // 操作端只发「意图」，不发状态。下面这些在一主多从里是调度中心的私事，
+        // 操作端没有引擎也没有 worker 池，静默忽略比报错更合理（界面已置灰）
+        match cmd {
+            Cmd::Start => c.queue_ctrl("start"),
+            Cmd::Pause => c.queue_ctrl("pause"),
+            Cmd::RestartAll => c.queue_ctrl("restart"),
+            // 取消全部：只取消本机提交的。别人的任务不该被一个操作端点掉
+            Cmd::CancelAll => c.cancel_all_mine(),
+            Cmd::CancelOne(id) => c.cancel(vec![id]),
+            Cmd::CancelJobs(ids) => c.cancel(ids),
+            Cmd::RemoveJobs(ids) => c.remove(ids),
+            Cmd::SubmitJobs(specs) => c.submit(&specs),
+            Cmd::SetJobFrames(id, f) => c.set_frames(id, f),
+            Cmd::MoveJob(id, d) => c.move_job(id, d),
+            Cmd::SetJobSequential(id, b) => c.set_sequential(id, b),
+            // 整表替换是「界面对自己那台引擎」的同步方式。操作端下
+            // app.jobs 永远是空的，入队/出队都直接走 SubmitJobs / RemoveJobs
+            Cmd::SetJobs(_) => {}
+            Cmd::SetConcurrency(_)
+            | Cmd::SetRetries(_)
+            | Cmd::AttachHub(..)
+            | Cmd::DetachHub
+            | Cmd::RefreshWorkers
+            | Cmd::WorkerSlots(..)
+            | Cmd::WorkerPause(..)
+            | Cmd::Shutdown => {}
+        }
+    }
+
+    fn is_client(&self) -> bool {
+        matches!(self, Backend::Net(_))
+    }
+
+    fn client(&self) -> Option<&Arc<client::Client>> {
+        match self {
+            Backend::Net(c) => Some(c),
+            Backend::Local(_) => None,
+        }
+    }
+
+    /// 「这台机器是不是任务的主人」。本机引擎模式下一切都归自己管。
+    fn mine(&self, owner: &str) -> bool {
+        match self {
+            Backend::Local(_) => true,
+            // 老数据 owner 是空串（没有这个字段的年代存的），只有调度中心能动
+            Backend::Net(c) => !owner.is_empty() && owner == c.me(),
+        }
+    }
+}
+
+/// 操作端的连接状态。界面只用它决定状态栏文案与几个按钮的可用性。
+#[derive(Clone, Default)]
+struct LinkState {
+    connected: bool,
+    peer: String,
+    why: String,
+}
+
 struct App {
     projects: Vec<Project>,
     /// 当前中栏展示的节点索引 (项目下标, 节点下标)
@@ -69,14 +149,33 @@ struct App {
     retries: u32,
     last_sig: String,
     drag_hover: bool,
-    engine: Engine,
+    back: Backend,
+    /// 多机 Hub。开着的时候队列快照要顺手推给操作端。
+    multi: Rc<RefCell<Option<Arc<remote::Hub>>>>,
+    /// 操作端与调度中心的连接状态（本地模式下恒为「不适用」）
+    link: LinkState,
+    /// 操作端攒着待提交的任务：勾一批节点只发一个请求，别一个节点一条 TCP 消息
+    submit_buf: Vec<JobSpec>,
     ui_db: Db,
     evt_tx: mpsc::Sender<Event>,
     autorun: bool,
 }
 
+/// 任务 id = `工程key::节点路径@主机名`。
+///
+/// 带主机名是给多操作端用的：两台机器各自提交同一工程里的同名节点，
+/// 不带的话会在 `jobs.id` 主键上撞车，谁后提交谁覆盖。
+/// 同一台机器重复提交同一节点仍然幂等（id 一样）。
 fn job_id(key: &str, node: &str) -> String {
-    format!("{key}::{node}")
+    format!("{key}::{node}@{}", my_host())
+}
+
+/// 本机在队列里的「身份」。默认取主机名，`--host` 可以覆盖。
+///
+/// 覆盖不是给强迫症准备的：同一台机器上开两个操作端做回归、
+/// 或者几台机器出厂主机名撞成一样的 `DESKTOP-4F2K9A` 时，得能手动分开。
+fn my_host() -> String {
+    arg_value("--host").unwrap_or_else(remote::host_of_me)
 }
 
 fn truncate(s: &str, n: usize) -> String {
@@ -392,7 +491,13 @@ fn short_job(id: &str) -> String {
         .to_string()
 }
 
-fn qtask_of(v: &JobView) -> QTask {
+/// `me` 是操作端自己的主机名：`None` 表示本机就是调度中心，一切任务都归自己管。
+fn qtask_of(v: &JobView, me: Option<&str>) -> QTask {
+    let mine = match me {
+        None => true,
+        // 老数据 owner 是空串（没有这个字段的年代存的），只有调度中心能动
+        Some(h) => !v.owner.is_empty() && v.owner == h,
+    };
     QTask {
         nid: v.id.clone().into(),
         title: v.title.clone().into(),
@@ -405,17 +510,21 @@ fn qtask_of(v: &JobView) -> QTask {
         tone: v.tone,
         host: v.host.clone().into(),
         seq: v.sequential,
+        owner: v.owner.clone().into(),
+        mine,
     }
 }
 
 fn rebuild_queue(ui: &AppWindow, app: &App) {
+    let me = app.back.client().map(|c| c.me().to_string());
+    let me = me.as_deref();
     let model = ui.get_queue();
     if model.row_count() == app.views.len() {
         for (i, v) in app.views.iter().enumerate() {
-            model.set_row_data(i, qtask_of(v));
+            model.set_row_data(i, qtask_of(v, me));
         }
     } else {
-        let rows: Vec<QTask> = app.views.iter().map(qtask_of).collect();
+        let rows: Vec<QTask> = app.views.iter().map(|v| qtask_of(v, me)).collect();
         ui.set_queue(ModelRc::new(VecModel::from(rows)));
     }
     ui.set_queue_count(app.views.len().to_string().into());
@@ -446,6 +555,21 @@ fn rebuild_queue(ui: &AppWindow, app: &App) {
     if failed > 0 {
         st.push_str(&format!(" · {} 失败", failed));
         tone = 3;
+    }
+    // 操作端：连接状态比队列状态更急——「看着像空闲」其实是断了连不上，
+    // 用户会以为一切正常。所以断线单独盖掉状态灯
+    if app.back.is_client() {
+        if app.link.connected {
+            st = format!("↔ {} · {st}", app.link.peer);
+        } else {
+            let why = if app.link.why.is_empty() {
+                String::new()
+            } else {
+                format!(" · {}", truncate(&app.link.why, 36))
+            };
+            st = format!("未连接调度中心{why} · {st}");
+            tone = 3;
+        }
     }
     ui.set_status_text(st.into());
     // 顶栏状态灯跟着走：灰=空闲，蓝=运行，琥珀=待执行，红=有失败
@@ -489,6 +613,7 @@ fn make_spec(app: &App, pi: usize, ni: usize) -> Option<JobSpec> {
         .unwrap_or(false);
     Some(JobSpec {
         id,
+        owner: remote::host_of_me(),
         project_key: p.key.clone(),
         hip: p.hip.clone(),
         hython: p.hython.clone(),
@@ -505,11 +630,26 @@ fn make_spec(app: &App, pi: usize, ni: usize) -> Option<JobSpec> {
 
 /// 插入任务：缓存永远排在渲染之前（自动依赖排序，之后可手动上下调）
 fn insert_job(app: &mut App, spec: JobSpec) {
-    if app.jobs.iter().any(|j| j.id == spec.id) {
+    // 判重看「已入队」而不是 app.jobs：操作端的 app.jobs 永远是空的，
+    // 用后者判会让同一节点被反复提交
+    if app.queued.contains_key(&spec.id) {
         return;
     }
     // 状态立即转给界面，不等引擎回环（回环要等下一轮调度）
     app.queued.insert(spec.id.clone(), JobStatus::Queued);
+    let title = spec.title();
+    if app.back.is_client() {
+        // 操作端：位置由对端按 ord 决定（一律排到队尾）。这里只攒着，
+        // 等 sync_jobs 一次性发出去——勾 30 个节点不该发 30 条消息
+        app.submit_buf.push(spec);
+        app.log_dirty = true;
+        app.log.push(format!(
+            "{}  已提交到调度中心：{}",
+            pyproc::now_hms(),
+            title
+        ));
+        return;
+    }
     let pos = if spec.category == Category::Cache {
         app.jobs
             .iter()
@@ -519,7 +659,6 @@ fn insert_job(app: &mut App, spec: JobSpec) {
     } else {
         app.jobs.len()
     };
-    let title = spec.title();
     app.jobs.insert(pos, spec);
     app.log_dirty = true;
     app.log.push(format!(
@@ -530,8 +669,16 @@ fn insert_job(app: &mut App, spec: JobSpec) {
 }
 
 fn remove_job(app: &mut App, id: &str) {
-    app.jobs.retain(|j| j.id != id);
     app.queued.remove(id);
+    if app.back.is_client() {
+        // 还没发出去的提交直接撤回，别出现「刚移除又被提交」的来回
+        app.submit_buf.retain(|s| s.id != id);
+        if let Some(c) = app.back.client() {
+            c.remove(vec![id.to_string()]);
+        }
+        return;
+    }
+    app.jobs.retain(|j| j.id != id);
 }
 
 fn queue_everything(app: &mut App) {
@@ -547,8 +694,19 @@ fn queue_everything(app: &mut App) {
     sync_jobs(app);
 }
 
-fn sync_jobs(app: &App) {
-    app.engine.send(Cmd::SetJobs(app.jobs.clone()));
+fn sync_jobs(app: &mut App) {
+    if app.back.is_client() {
+        // 操作端不整表替换：入队走 SubmitJobs、出队走 RemoveJobs，
+        // 顺序由对端持有。这里只把攒着的提交换成一次请求
+        if !app.submit_buf.is_empty() {
+            let batch = std::mem::take(&mut app.submit_buf);
+            if let Some(c) = app.back.client() {
+                c.submit(&batch);
+            }
+        }
+        return;
+    }
+    app.back.send(Cmd::SetJobs(app.jobs.clone()));
 }
 
 // ───────────────────────── 交互动作 ─────────────────────────
@@ -750,7 +908,13 @@ fn commit_range(ui: &AppWindow, app: &mut App, idx: usize, text: String) {
         } else {
             app.ranges.insert(id.clone(), fr.clone());
         }
-        if let Some(j) = app.jobs.iter_mut().find(|j| j.id == id) {
+        if app.back.is_client() {
+            // 操作端：只改已经提交到调度中心的那条。没提交的改动留在本地，
+            // 下次勾选时随 JobSpec 一起带过去（那时它才存在）
+            if app.queued.contains_key(&id) {
+                app.back.send(Cmd::SetJobFrames(id.clone(), fr.label()));
+            }
+        } else if let Some(j) = app.jobs.iter_mut().find(|j| j.id == id) {
             j.frames = fr;
             sync_jobs(app);
         }
@@ -1269,6 +1433,24 @@ fn token_of_args() -> String {
     arg_value("--token").unwrap_or_default()
 }
 
+/// 操作端模式：`--client 1.2.3.4:7878`。
+///
+/// 与 `--worker` 的区别是**角色**：worker 是纯算力（没有窗口、不碰库），
+/// 操作端有完整界面、能提交和取消，只是队列归对端。同一台机器可以既当操作端
+/// 又当 worker（开两个进程），但一个进程只能挑一边。
+fn client_target() -> Option<String> {
+    let args: Vec<String> = std::env::args().collect();
+    let i = args.iter().position(|a| a == "--client")?;
+    match args.get(i + 1) {
+        // 只写 `--client` 不带地址：给个明确提示，别让它静默连 localhost
+        Some(v) if !v.starts_with("--") => Some(v.clone()),
+        _ => {
+            eprintln!("--client 后面要跟调度中心地址，例如 --client 192.168.0.51:7878");
+            None
+        }
+    }
+}
+
 /// 自动生成一个 6 位口令，避免「谁都能连上来领活」。用时间 + pid 混一下就行——
 /// 这不是防破解，只是防同网段里另一个人的程序误连/乱连。
 fn gen_token() -> String {
@@ -1371,6 +1553,8 @@ fn main() -> Result<(), slint::PlatformError> {
     let ui = AppWindow::new()?;
     // 顶栏铭牌下的版本号：单一来源是 Cargo.toml 的 version，改版本只改那一处
     ui.set_app_version(format!("v{}", env!("CARGO_PKG_VERSION")).into());
+    // 操作端：藏掉调度参数（并发 / 重试），它们归对端管
+    ui.set_is_client(client_target().is_some());
 
     let installs = houdini::detect_installs();
 
@@ -1382,6 +1566,10 @@ fn main() -> Result<(), slint::PlatformError> {
         eprintln!("数据库不可用: {e}");
         panic!("{e}")
     });
+
+    // 老库迁移：任务 id 补上 `@主机名`（多操作端靠它区分提交者与主键）。
+    // 必须跑在读队列之前，否则下面读出来的还是旧 id。
+    engine_db.migrate_job_owner(&my_host());
 
     // 启动时逐个 hip 认一遍制作版本；没被手动锁定的工程顺手修正到正确安装
     let mut projects = ui_db.load_projects();
@@ -1397,18 +1585,42 @@ fn main() -> Result<(), slint::PlatformError> {
             }
         }
     }
-    let jobs: Vec<JobSpec> = engine_db
-        .load_jobs()
-        .into_iter()
-        .map(|(s, _, _)| s)
-        .collect();
-    let ranges = load_ranges(&ui_db);
+    let target = client_target();
+    let jobs: Vec<JobSpec> = if target.is_some() {
+        // 操作端不读本地队列：队列的唯一来源是对端的快照。读出来只会出现
+        // 「界面上有一批本机旧任务、对端根本不知道」的分叉
+        Vec::new()
+    } else {
+        engine_db
+            .load_jobs()
+            .into_iter()
+            .map(|(s, _, _)| s)
+            .collect()
+    };
+    let ranges = if target.is_some() {
+        HashMap::new()
+    } else {
+        load_ranges(&ui_db)
+    };
+
+    // 多机执行：默认不开。设备面板里一键开启（不用记命令行参数）；带 `--listen`
+    // 启动则自动开。口令没给就自动生成一个，避免同网段的人随手连上来领活。
+    let multi: Rc<RefCell<Option<Arc<remote::Hub>>>> = Rc::new(RefCell::new(None));
 
     let (evt_tx, evt_rx) = mpsc::channel::<Event>();
-    let engine = Engine::spawn(evt_tx.clone(), engine_db);
-    if !jobs.is_empty() {
-        engine.send(Cmd::SetJobs(jobs.clone()));
-    }
+    let back = match &target {
+        Some(addr) => {
+            let c = client::Client::start(addr.clone(), token_of_args(), my_host(), evt_tx.clone());
+            Backend::Net(c)
+        }
+        None => {
+            let engine = Engine::spawn(evt_tx.clone(), engine_db);
+            if !jobs.is_empty() {
+                engine.send(Cmd::SetJobs(jobs.clone()));
+            }
+            Backend::Local(engine)
+        }
+    };
 
     let app = Rc::new(RefCell::new(App {
         projects,
@@ -1431,7 +1643,19 @@ fn main() -> Result<(), slint::PlatformError> {
         retries: 2,
         last_sig: String::new(),
         drag_hover: false,
-        engine,
+        back,
+        multi: multi.clone(),
+        link: LinkState {
+            // 操作端启动时先显示「连接中」，连上后由 Event::Link 改写
+            connected: false,
+            peer: target.clone().unwrap_or_default(),
+            why: if target.is_some() {
+                "正在连接…".into()
+            } else {
+                String::new()
+            },
+        },
+        submit_buf: Vec::new(),
         ui_db,
         evt_tx: evt_tx.clone(),
         autorun: std::env::args().any(|a| a == "--run"),
@@ -1446,9 +1670,6 @@ fn main() -> Result<(), slint::PlatformError> {
         );
     }
 
-    // 多机执行：默认不开。设备面板里一键开启（不用记命令行参数）；带 `--listen`
-    // 启动则自动开。口令没给就自动生成一个，避免同网段的人随手连上来领活。
-    let multi: Rc<RefCell<Option<Arc<remote::Hub>>>> = Rc::new(RefCell::new(None));
     let multi_port = listen_port().unwrap_or(remote::DEFAULT_PORT);
     let multi_token = {
         let t = token_of_args();
@@ -1481,9 +1702,25 @@ fn main() -> Result<(), slint::PlatformError> {
             if multi.borrow().is_some() {
                 return;
             }
+            // 操作端自己不是调度中心：它连的那台才管 worker 池。
+            // 在这边再开一个监听只会变成第二套队列，两边各跑各的
+            if app.borrow().back.is_client() {
+                if let Some(ui) = ui_weak.upgrade() {
+                    ui.set_multi_on(false);
+                    ui.set_device_hint("操作端不提供多机监听，开关在调度中心那台".into());
+                }
+                push_log(
+                    &mut app.borrow_mut(),
+                    format!(
+                        "{}  这台是操作端，不能开启多机：请在调度中心那台打开设备面板里的「开启多机」",
+                        pyproc::now_hms()
+                    ),
+                );
+                return;
+            }
             match remote::Hub::start(multi_port, &token) {
                 Ok((hub, hrx)) => {
-                    app.borrow().engine.send(Cmd::AttachHub(hub.clone(), hrx));
+                    app.borrow().back.send(Cmd::AttachHub(hub.clone(), hrx));
                     *multi.borrow_mut() = Some(hub.clone());
                     if let Some(ui) = ui_weak.upgrade() {
                         ui.set_multi_on(true);
@@ -1522,7 +1759,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 return;
             };
             hub.stop();
-            app.borrow().engine.send(Cmd::DetachHub);
+            app.borrow().back.send(Cmd::DetachHub);
             if let Some(ui) = ui_weak.upgrade() {
                 ui.set_multi_on(false);
                 ui.set_device_hint("多机未开启：点「开启多机」重新接入".into());
@@ -1534,9 +1771,20 @@ fn main() -> Result<(), slint::PlatformError> {
         })
     };
 
-    // `--listen` 给了就启动即开，保持脚本化用法
+    // `--listen` 给了就启动即开，保持脚本化用法。
+    // 操作端不听端口：它的 worker 池在对端，这边再开一个就是第二套队列
     if listen_port().is_some() {
-        start_multi();
+        if target.is_some() {
+            push_log(
+                &mut app.borrow_mut(),
+                format!(
+                    "{}  这台是操作端（--client），--listen 已忽略：多机开关在调度中心那台",
+                    pyproc::now_hms()
+                ),
+            );
+        } else {
+            start_multi();
+        }
     }
 
     {
@@ -1675,7 +1923,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let mut a = app.borrow_mut();
         a.autorun = false;
         queue_everything(&mut a);
-        a.engine.send(Cmd::Start);
+        a.back.send(Cmd::Start);
         flush_log(&ui, &mut a);
     }
 
@@ -1842,21 +2090,21 @@ fn main() -> Result<(), slint::PlatformError> {
             // 改了帧范围又直接点「开始」：先把草稿提交，再下发 Start
             flush_draft(&ui, &mut a);
             flush_log(&ui, &mut a);
-            a.engine.send(Cmd::Start);
+            a.back.send(Cmd::Start);
         });
     }
     {
         let app = app.clone();
         ui.on_pause_all(move || {
             let a = app.borrow();
-            a.engine.send(Cmd::Pause);
+            a.back.send(Cmd::Pause);
         });
     }
     {
         let app = app.clone();
         ui.on_cancel_all(move || {
             let a = app.borrow();
-            a.engine.send(Cmd::CancelAll);
+            a.back.send(Cmd::CancelAll);
         });
     }
     {
@@ -1875,11 +2123,31 @@ fn main() -> Result<(), slint::PlatformError> {
                 .filter(|v| JobStatus::parse(&v.status).is_finished())
                 .map(|v| v.id.clone())
                 .collect();
+            if a.back.is_client() {
+                // 操作端只清自己的：别人的已完成任务由它的提交者收尾
+                let mine: Vec<String> = a
+                    .views
+                    .iter()
+                    .filter(|v| finished.contains(&v.id) && a.back.mine(&v.owner))
+                    .map(|v| v.id.clone())
+                    .collect();
+                let n = mine.len();
+                if n > 0 {
+                    if let Some(c) = a.back.client() {
+                        c.remove(mine);
+                    }
+                    push_log(&mut a, format!("已请求清空 {n} 个已结束的任务"));
+                } else {
+                    push_log(&mut a, "执行区里没有本机提交的已结束任务".into());
+                }
+                flush_log(&ui, &mut a);
+                return;
+            }
             let before = a.jobs.len();
             a.jobs.retain(|j| !finished.contains(&j.id));
             let removed = before - a.jobs.len();
             if removed > 0 {
-                sync_jobs(&a);
+                sync_jobs(&mut a);
                 push_log(&mut a, format!("已清空 {removed} 个已结束的任务"));
             } else {
                 push_log(&mut a, "执行区里没有已结束的任务".into());
@@ -1894,11 +2162,11 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.on_restart_all(move || {
             let Some(ui) = ui_weak.upgrade() else { return };
             let mut a = app.borrow_mut();
-            if a.jobs.is_empty() {
+            if a.jobs.is_empty() && a.views.is_empty() {
                 push_log(&mut a, "执行区是空的，没有可重跑的任务".into());
             } else {
                 // 帧进度、重试次数由引擎一起清掉，清完立刻开始跑
-                a.engine.send(Cmd::RestartAll);
+                a.back.send(Cmd::RestartAll);
             }
             flush_log(&ui, &mut a);
         });
@@ -1918,10 +2186,10 @@ fn main() -> Result<(), slint::PlatformError> {
                 .map(|v| v.status == JobStatus::Running.label())
                 .unwrap_or(false);
             if running {
-                a.engine.send(Cmd::CancelOne(id));
+                a.back.send(Cmd::CancelOne(id));
             } else {
                 remove_job(&mut a, &id);
-                sync_jobs(&a);
+                sync_jobs(&mut a);
                 rebuild_nodes(&ui, &mut a);
             }
             flush_log(&ui, &mut a);
@@ -1935,10 +2203,16 @@ fn main() -> Result<(), slint::PlatformError> {
             let Some(ui) = ui_weak.upgrade() else { return };
             let mut a = app.borrow_mut();
             let id = id.to_string();
-            if let Some(i) = a.jobs.iter().position(|j| j.id == id) {
+            if a.back.is_client() {
+                // 操作端不自己重排：顺序在对端，发一个「上移一格」的请求，
+                // 界面等下一份快照自然就变了
+                if let Some(c) = a.back.client() {
+                    c.move_job(id, -1);
+                }
+            } else if let Some(i) = a.jobs.iter().position(|j| j.id == id) {
                 if i > 0 {
                     a.jobs.swap(i, i - 1);
-                    sync_jobs(&a);
+                    sync_jobs(&mut a);
                 }
             }
             rebuild_nodes(&ui, &mut a);
@@ -1952,10 +2226,14 @@ fn main() -> Result<(), slint::PlatformError> {
             let Some(ui) = ui_weak.upgrade() else { return };
             let mut a = app.borrow_mut();
             let id = id.to_string();
-            if let Some(i) = a.jobs.iter().position(|j| j.id == id) {
+            if a.back.is_client() {
+                if let Some(c) = a.back.client() {
+                    c.move_job(id, 1);
+                }
+            } else if let Some(i) = a.jobs.iter().position(|j| j.id == id) {
                 if i + 1 < a.jobs.len() {
                     a.jobs.swap(i, i + 1);
-                    sync_jobs(&a);
+                    sync_jobs(&mut a);
                 }
             }
             rebuild_nodes(&ui, &mut a);
@@ -2010,7 +2288,7 @@ fn main() -> Result<(), slint::PlatformError> {
             let mut a = app.borrow_mut();
             // 界面传的是真实并发数（不是下拉下标），1/4/6/8 这类不连续的值才对得上
             a.concurrency = (n.max(0) as usize).max(1);
-            a.engine.send(Cmd::SetConcurrency(a.concurrency));
+            a.back.send(Cmd::SetConcurrency(a.concurrency));
         });
     }
 
@@ -2019,7 +2297,7 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.on_retry_changed(move |i| {
             let mut a = app.borrow_mut();
             a.retries = i.max(0) as u32;
-            a.engine.send(Cmd::SetRetries(a.retries));
+            a.back.send(Cmd::SetRetries(a.retries));
         });
     }
 
@@ -2039,7 +2317,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let app = app.clone();
         ui.on_toggle_devices(move || {
             // 面板要显示最新状态：让引擎推一份快照过来
-            app.borrow().engine.send(Cmd::RefreshWorkers);
+            app.borrow().back.send(Cmd::RefreshWorkers);
         });
     }
 
@@ -2048,7 +2326,7 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.on_worker_slots(move |id, n| {
             // 界面只报「按了 + 或 -」后的目标值，状态全在引擎侧，面板靠快照刷新
             app.borrow()
-                .engine
+                .back
                 .send(Cmd::WorkerSlots(id.max(0) as usize, n.clamp(1, 16) as u32));
         });
     }
@@ -2057,7 +2335,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let app = app.clone();
         ui.on_worker_pause(move |id, paused| {
             app.borrow()
-                .engine
+                .back
                 .send(Cmd::WorkerPause(id.max(0) as usize, paused));
         });
     }
@@ -2081,12 +2359,23 @@ fn main() -> Result<(), slint::PlatformError> {
         let app = app.clone();
         ui.on_task_sequential(move |id| {
             let mut a = app.borrow_mut();
+            if a.back.is_client() {
+                // 操作端的 app.jobs 是空的：当前值只能从快照里读
+                let cur = a
+                    .views
+                    .iter()
+                    .find(|v| v.id == id.as_str())
+                    .map(|v| v.sequential)
+                    .unwrap_or(false);
+                a.back.send(Cmd::SetJobSequential(id.to_string(), !cur));
+                return;
+            }
             let Some(j) = a.jobs.iter_mut().find(|j| j.id == id.as_str()) else {
                 return;
             };
             j.sequential = !j.sequential;
             let seq = j.sequential;
-            a.engine.send(Cmd::SetJobSequential(id.to_string(), seq));
+            a.back.send(Cmd::SetJobSequential(id.to_string(), seq));
         });
     }
 
@@ -2219,6 +2508,9 @@ fn main() -> Result<(), slint::PlatformError> {
                     match ev {
                         Event::Log(l) => push_log(&mut a, l),
                         Event::Workers(views) => {
+                            if let Some(h) = a.multi.borrow().as_ref() {
+                                h.push_workers(views.clone());
+                            }
                             let online = views.iter().filter(|v| v.online).count();
                             // 顶栏显示「设备 N」：N 含本机自己
                             ui.set_device_label(format!("设备 {}", online + 1).into());
@@ -2278,6 +2570,18 @@ fn main() -> Result<(), slint::PlatformError> {
                             }
                             ui.set_devices(ModelRc::new(VecModel::from(list)));
                         }
+                        Event::Link {
+                            connected,
+                            peer,
+                            why,
+                        } => {
+                            a.link = LinkState {
+                                connected,
+                                peer: peer.clone(),
+                                why,
+                            };
+                            rebuild_queue(&ui, &a);
+                        }
                         Event::Queue(views) => {
                             let sig = signature(&views);
                             a.queued = views
@@ -2285,10 +2589,36 @@ fn main() -> Result<(), slint::PlatformError> {
                                 .map(|v| (v.id.clone(), JobStatus::parse(&v.status)))
                                 .collect();
                             a.views = views;
+                            // 操作端：把服务端那份规范写法回填到「帧范围」，
+                            // 否则节点表显示的是本地默认范围，和实际在跑的对不上
+                            if a.back.is_client() {
+                                let fills: Vec<(String, FrameSet)> = a
+                                    .views
+                                    .iter()
+                                    .filter(|v| a.back.mine(&v.owner) && !v.spec_frames.is_empty())
+                                    .filter_map(|v| {
+                                        FrameSet::parse(&v.spec_frames)
+                                            .ok()
+                                            .map(|f| (v.id.clone(), f))
+                                    })
+                                    .collect();
+                                for (id, f) in fills {
+                                    a.ranges.insert(id, f);
+                                }
+                            }
                             queue_changed = true;
                             let node_state_changed = sig != a.last_sig;
                             a.last_sig = sig;
                             rebuild_queue(&ui, &a);
+                            // 推给操作端：它们没有自己的队列，界面全靠这份快照。
+                            // Hub 内部按 100ms 合并，这里每帧调用也不会打爆网段。
+                            if let Some(h) = a.multi.borrow().as_ref() {
+                                let running = a
+                                    .views
+                                    .iter()
+                                    .any(|v| v.status == JobStatus::Running.label());
+                                h.push_snapshot(&a.views, running);
+                            }
                             if node_state_changed {
                                 // 行集合不变时逐行对齐就够了；几千个节点整表重建会卡住界面
                                 if a.only_unadded {
@@ -2349,7 +2679,7 @@ fn main() -> Result<(), slint::PlatformError> {
                             if a.autorun && a.projects.iter().all(|p| !p.loading) {
                                 a.autorun = false;
                                 queue_everything(&mut a);
-                                a.engine.send(Cmd::Start);
+                                a.back.send(Cmd::Start);
                             }
                         }
                     }
@@ -2364,13 +2694,32 @@ fn main() -> Result<(), slint::PlatformError> {
     // 调试用：--devices-open 启动即展开设备面板（配合 --snapshot 做界面回归）
     if std::env::args().any(|a| a == "--devices-open") {
         let ui_weak = ui.as_weak();
-        let engine = app.borrow().engine.sender();
+        let back = app.borrow().back.clone();
         slint::Timer::single_shot(Duration::from_millis(800), move || {
             if let Some(ui) = ui_weak.upgrade() {
                 ui.set_devices_open(true);
-                let _ = engine.send(Cmd::RefreshWorkers);
+                let _ = back.send(Cmd::RefreshWorkers);
             }
         });
+    }
+
+    // 调试用：--pick-project <key 片段或 hip 路径片段> 先选中某个工程，
+    // 给 `--click-node` 打靶用（回归时左栏常有好几个工程，默认选中的那个未必有节点）
+    if let Some(pos) = std::env::args().position(|a| a == "--pick-project") {
+        if let Some(pat) = std::env::args().nth(pos + 1) {
+            let ui_weak = ui.as_weak();
+            let app = app.clone();
+            slint::Timer::single_shot(Duration::from_millis(1100), move || {
+                if let Some(ui) = ui_weak.upgrade() {
+                    let idx = app.borrow().projects.iter().position(|p| {
+                        p.key.contains(&pat) || p.hip.to_string_lossy().contains(&pat)
+                    });
+                    if let Some(i) = idx {
+                        ui.invoke_shot_selected(i as i32);
+                    }
+                }
+            });
+        }
     }
 
     // 调试用：--click-node <行号> 直接触发一次勾选回调，绕开鼠标命中测试
@@ -2406,6 +2755,9 @@ fn main() -> Result<(), slint::PlatformError> {
                     match parts.next().unwrap_or("") {
                         "clear-finished" => ui.invoke_clear_finished(),
                         "restart-all" => ui.invoke_restart_all(),
+                        "start-all" => ui.invoke_start_all(),
+                        "pause-all" => ui.invoke_pause_all(),
+                        "cancel-all" => ui.invoke_cancel_all(),
                         "worker-slots" => {
                             let id = parts.next().and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
                             let n = parts.next().and_then(|s| s.parse::<i32>().ok()).unwrap_or(1);

@@ -70,7 +70,9 @@ impl Db {
                 -- 读的时候为空就退回 fstart..fend 当连续区间
                 frames     TEXT NOT NULL DEFAULT '',
                 -- 顺序执行：1 = 不允许多机分片（跨帧依赖的解算序列）
-                sequential INTEGER NOT NULL DEFAULT 0
+                sequential INTEGER NOT NULL DEFAULT 0,
+                -- 提交者主机名。空串 = 多操作端之前的老数据（只有调度中心能动）
+                owner      TEXT NOT NULL DEFAULT ''
             );
             CREATE TABLE IF NOT EXISTS frames (
                 job_id TEXT NOT NULL,
@@ -94,6 +96,12 @@ impl Db {
             let _ = self.conn.execute_batch(
                 "ALTER TABLE jobs ADD COLUMN frames TEXT NOT NULL DEFAULT ''",
             );
+        }
+        // 老库补列：jobs.owner（提交者，多操作端用）
+        if !self.has_column("jobs", "owner") {
+            let _ = self
+                .conn
+                .execute_batch("ALTER TABLE jobs ADD COLUMN owner TEXT NOT NULL DEFAULT ''");
         }
         // 老库补列：jobs.sequential（顺序执行标记）
         if !self.has_column("jobs", "sequential") {
@@ -211,8 +219,8 @@ impl Db {
         let _ = self.conn.execute(
             "INSERT INTO jobs (id, ord, project_key, hip, hython, houdini, shot, node_path,
                                node_type, category, output, fstart, fend, status, attempts, frames,
-                               sequential)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)
+                               sequential, owner)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)
              ON CONFLICT(id) DO UPDATE SET
                 ord=excluded.ord, status=excluded.status, attempts=excluded.attempts,
                 fstart=excluded.fstart, fend=excluded.fend, frames=excluded.frames,
@@ -234,8 +242,20 @@ impl Db {
                 status.as_str(),
                 attempts,
                 spec.frames.label(),
-                spec.sequential as i32
+                spec.sequential as i32,
+                spec.owner
             ],
+        );
+    }
+
+    /// 只更新状态与重试次数，**不动 ord**。
+    ///
+    /// `save_job(.., 0, ..)` 会把任务顺序改到队首：取消一个任务、重启之后
+    /// 它就跑到队列最前面去了。状态变化走这个口，顺序字段保持原样。
+    pub fn update_job_status(&self, spec: &JobSpec, status: JobStatus, attempts: u32) {
+        let _ = self.conn.execute(
+            "UPDATE jobs SET status=?2, attempts=?3 WHERE id=?1",
+            params![spec.id, status.as_str(), attempts],
         );
     }
 
@@ -251,8 +271,8 @@ impl Db {
             let _ = tx.execute(
                 "INSERT INTO jobs (id, ord, project_key, hip, hython, houdini, shot, node_path,
                                    node_type, category, output, fstart, fend, status, attempts, frames,
-                                   sequential)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)
+                                   sequential, owner)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)
                  ON CONFLICT(id) DO UPDATE SET
                     ord=excluded.ord, status=excluded.status, attempts=excluded.attempts,
                     fstart=excluded.fstart, fend=excluded.fend, frames=excluded.frames,
@@ -274,7 +294,8 @@ impl Db {
                     status.as_str(),
                     attempts,
                     spec.frames.label(),
-                    spec.sequential as i32
+                    spec.sequential as i32,
+                    spec.owner
                 ],
             );
         }
@@ -345,7 +366,7 @@ impl Db {
         let mut out = Vec::new();
         let Ok(mut stmt) = self.conn.prepare(
             "SELECT id,project_key,hip,hython,houdini,shot,node_path,node_type,category,
-                    output,fstart,fend,status,attempts,frames,sequential
+                    output,fstart,fend,status,attempts,frames,sequential,owner
              FROM jobs ORDER BY ord ASC",
         ) else {
             return out;
@@ -368,6 +389,7 @@ impl Db {
                 r.get::<_, i64>(13)?,
                 r.get::<_, String>(14)?,
                 r.get::<_, i64>(15)?,
+                r.get::<_, String>(16)?,
             ))
         }) {
             for row in rows.flatten() {
@@ -388,12 +410,14 @@ impl Db {
                     attempts,
                     frames,
                     sequential,
+                    owner,
                 ) = row;
                 // frames 列是后加的：老库里是空串，退回 fstart..fend 当连续区间
                 let frames = FrameSet::parse(&frames).unwrap_or_else(|_| FrameSet::span(fstart, fend));
                 out.push((
                     JobSpec {
                         id,
+                        owner,
                         project_key,
                         hip: PathBuf::from(hip),
                         hython: PathBuf::from(hython),
@@ -412,6 +436,73 @@ impl Db {
             }
         }
         out
+    }
+
+    /// 老库迁移：任务 id 从 `key::node` 补成 `key::node@主机名`。
+    ///
+    /// 不迁的话两台机器提交同名工程里的同名节点会撞 `jobs.id` 主键。
+    /// `frames` 与 `meta.ranges` 里引用的 id 一起改，整段一个事务，失败全部回滚——
+    /// 只改一半的库比不迁更糟（任务找得到、已完成帧对不上，会重跑并覆盖输出）。
+    ///
+    /// `meta.perf` 里的 `job|host` 键故意不改：那是「上次测的耗时」，对不上就是
+    /// 回到经验值，不影响正确性。
+    pub fn migrate_job_owner(&self, host: &str) {
+        if host.is_empty() {
+            return;
+        }
+        let stale: Vec<String> = {
+            let Ok(mut stmt) = self.conn.prepare("SELECT id FROM jobs WHERE id NOT LIKE '%@%'")
+            else {
+                return;
+            };
+            let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) else {
+                return;
+            };
+            rows.flatten().collect()
+        };
+        if stale.is_empty() {
+            // 没有要改的 id，但可能还有 owner 为空的（刚加列的老库）
+            let _ = self
+                .conn
+                .execute("UPDATE jobs SET owner=?1 WHERE owner=''", params![host]);
+            return;
+        }
+        let Ok(tx) = self.conn.unchecked_transaction() else {
+            return;
+        };
+        for id in &stale {
+            let new = format!("{id}@{host}");
+            let _ = tx.execute(
+                "UPDATE OR REPLACE jobs SET id=?2 WHERE id=?1",
+                params![id.as_str(), new.as_str()],
+            );
+            // frames 主键是 (job_id, frame)：新 id 下已存在同一帧时替换，不报错
+            let _ = tx.execute(
+                "UPDATE OR REPLACE frames SET job_id=?2 WHERE job_id=?1",
+                params![id.as_str(), new.as_str()],
+            );
+        }
+        let _ = tx.execute("UPDATE jobs SET owner=?1 WHERE owner=''", params![host]);
+        if tx.commit().is_err() {
+            return;
+        }
+
+        // meta.ranges 的 key 也是任务 id，跟着改；值（帧范围）原样保留
+        if let Some(v) = self.get_meta("ranges") {
+            if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(&v)
+            {
+                let mut next = serde_json::Map::new();
+                for (k, val) in map {
+                    let nk = if k.contains('@') {
+                        k
+                    } else {
+                        format!("{k}@{host}")
+                    };
+                    next.insert(nk, val);
+                }
+                self.set_meta("ranges", &serde_json::Value::Object(next).to_string());
+            }
+        }
     }
 
     // ── 设置 ──

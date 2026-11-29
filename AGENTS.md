@@ -298,6 +298,25 @@ cargo build --release    # 产物 target/release/houdini-render-queue.exe
 缺就自动跳过。**改多机相关代码后必须跑它**——里面几条用例是照着真实踩过的 bug 写的，
 改回旧逻辑会立刻红。
 
+多操作端（`docs/multi-client.md`）用手工联调 + `devtest/client_probe.py`：
+
+```bash
+# 调度中心（一个进程）
+APPDATA=devtest/out/sched-appdata target/debug/houdini-render-queue.exe --listen 7878 --token TEST01
+# 操作端（另一个进程）。--host 是给它一个「另一台机器」的身份，便于看「来自 X 机」标签
+APPDATA=devtest/out/cli-appdata target/debug/houdini-render-queue.exe \
+  --client 127.0.0.1:7878 --token TEST01 --host PC-B
+# 不看界面、只验协议
+python devtest/client_probe.py --master 127.0.0.1:7878 --token TEST01 --host PC-B --submit --hip <hip> --frames 1-20
+```
+
+操作端特有的回归点：顶栏状态文字要出现 `↔ <地址>（<主机名>）`；别人的任务卡片带
+「来自 X 机」且 ▲▼× 变淡；操作端勾选节点后调度中心日志要有「收到 N 个新任务，已排到队尾」；
+关掉调度中心后操作端状态栏要变「未连接调度中心」并自己重连回来。
+
+给别人配机器时不要现编步骤：照 `docs/agent-setup-machine.md`（全角色 Agent 手册：
+调度中心 / 渲染节点 / 操作端各自的命令与精确日志判据）。
+
 ---
 
 ## 8. 改代码前必须知道的坑

@@ -415,6 +415,7 @@ use crate::queue::{Cmd, Engine};
 fn job(id: &str, hip: &Path, hy: &Path, frames: FrameSet) -> JobSpec {
     JobSpec {
         id: id.into(),
+        owner: String::new(),
         project_key: "k".into(),
         hip: hip.to_path_buf(),
         hython: hy.to_path_buf(),
@@ -674,4 +675,589 @@ fn live_reconnect_does_not_duplicate_rows() {
         "重连后设备面板多出一行：{:?}",
         hub.views().iter().map(|v| (v.id, v.host.clone(), v.online)).collect::<Vec<_>>()
     );
+}
+
+
+// ───────────────────── 操作端：多客户端提交到同一条队列 ─────────────────────
+//
+// 这些用例连的是真 Hub（同一个 TCP 端口），用一个最小的「操作端」实现走完
+// 握手 → 收快照 → 提交 / 取消 → 收 Ack。业务逻辑全在服务端，客户端一侧
+// 只是收发 JSON，所以不需要起界面进程。
+
+use crate::remote::{JobSpecDto, Role};
+use std::io::Read;
+use std::net::TcpStream;
+
+/// 最小操作端：手写行协议，自己维护行缓冲。
+///
+/// 不用 `BufReader::read_line` 是因为它带读超时会把半行读丢——这里用裸 read
+/// 加自己的缓冲区，超时只是「这一轮没消息」，不会破坏流的完整性。
+struct Client {
+    s: TcpStream,
+    buf: String,
+    seq: u64,
+}
+
+impl Client {
+    fn connect(port: u16, host: &str, token: &str) -> Client {
+        let s = TcpStream::connect(("127.0.0.1", port)).expect("连不上 Hub");
+        let _ = s.set_nodelay(true);
+        let _ = s.set_read_timeout(Some(Duration::from_millis(150)));
+        let mut c = Client {
+            s,
+            buf: String::new(),
+            seq: 0,
+        };
+        let seq = c.next_seq();
+        c.send(&Msg::Hello {
+            seq,
+            ver: PROTO,
+            host: host.into(),
+            slots: 0,
+            houdini: vec!["22.0.429".into()],
+            token: token.into(),
+            resume: Vec::new(),
+            role: Role::Client,
+        });
+        c
+    }
+
+    fn next_seq(&mut self) -> u64 {
+        self.seq += 1;
+        self.seq
+    }
+
+    fn send(&mut self, m: &Msg) {
+        let _ = writeln!(self.s, "{}", m.to_line());
+        let _ = self.s.flush();
+    }
+
+    /// 等一条满足条件的消息。中间的 `Snapshot` 推送直接跳过。
+    fn wait<T>(&mut self, mut f: impl FnMut(&Msg) -> Option<T>, wait: Duration) -> Option<T> {
+        let deadline = Instant::now() + wait;
+        let mut chunk = [0u8; 8192];
+        loop {
+            while let Some(pos) = self.buf.find('\n') {
+                let line: String = self.buf.drain(..=pos).collect();
+                let line = line.trim();
+                if line.is_empty() {
+                    continue;
+                }
+                if let Ok(m) = serde_json::from_str::<Msg>(line) {
+                    if let Some(v) = f(&m) {
+                        return Some(v);
+                    }
+                }
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            match self.s.read(&mut chunk) {
+                Ok(0) => return None,
+                Ok(n) => self.buf.push_str(&String::from_utf8_lossy(&chunk[..n])),
+                Err(_) => {}
+            }
+        }
+    }
+
+    fn welcome(&mut self, wait: Duration) -> Vec<crate::model::JobView> {
+        self.wait(
+            |m| match m {
+                Msg::ClientWelcome { jobs, .. } => Some(jobs.clone()),
+                _ => None,
+            },
+            wait,
+        )
+        .expect("没收到 ClientWelcome")
+    }
+
+    fn ack(&mut self, seq: u64, wait: Duration) -> (bool, String) {
+        self.wait(
+            |m| match m {
+                Msg::Ack { seq: s, ok, why } if *s == seq => Some((*ok, why.clone())),
+                _ => None,
+            },
+            wait,
+        )
+        .expect("没收到 Ack")
+    }
+
+    fn submit(&mut self, jobs: Vec<JobSpecDto>) -> (bool, String) {
+        let seq = self.next_seq();
+        self.send(&Msg::SubmitJobs { seq, jobs });
+        self.ack(seq, Duration::from_secs(10))
+    }
+
+    fn cancel(&mut self, ids: Vec<String>) -> (bool, String) {
+        let seq = self.next_seq();
+        self.send(&Msg::CancelJobs { seq, ids });
+        self.ack(seq, Duration::from_secs(10))
+    }
+
+    fn remove(&mut self, ids: Vec<String>) -> (bool, String) {
+        let seq = self.next_seq();
+        self.send(&Msg::RemoveJobs { seq, ids });
+        self.ack(seq, Duration::from_secs(10))
+    }
+}
+
+fn dto(id: &str, owner: &str, hip: &Path, hy: &Path, frames: &str) -> JobSpecDto {
+    JobSpecDto {
+        id: id.into(),
+        owner: owner.into(),
+        project_key: "k".into(),
+        hip: hip.to_string_lossy().to_string(),
+        hython: hy.to_string_lossy().to_string(),
+        houdini: "22.0.429".into(),
+        shot: "sh010".into(),
+        node_path: "/out/geo_cache".into(),
+        node_type: "rop_geometry".into(),
+        category: "cache".into(),
+        output: "$HIP/geo/cache.$F4.bgeo.sc".into(),
+        frames: frames.into(),
+        sequential: false,
+    }
+}
+
+/// 排空引擎事件，顺便把队列快照转给 Hub 缓存——真实程序里这一步是主界面
+/// 的事件循环做的（收到 `Event::Queue` 后调 `hub.push_snapshot`）。
+fn pump_to_snap(
+    erx: &Receiver<Event>,
+    hub: &Arc<Hub>,
+    want: usize,
+    wait: Duration,
+) -> Vec<crate::model::JobView> {
+    let deadline = Instant::now() + wait;
+    let mut last = Vec::new();
+    while Instant::now() < deadline {
+        match erx.recv_timeout(Duration::from_millis(150)) {
+            Ok(Event::Queue(v)) => {
+                hub.push_snapshot(&v, false);
+                last = v;
+                if last.len() >= want {
+                    return last;
+                }
+            }
+            Ok(_) => {}
+            Err(_) => {}
+        }
+    }
+    hub.push_snapshot(&last, false);
+    last
+}
+
+fn ids_of(views: &[crate::model::JobView]) -> Vec<String> {
+    views.iter().map(|v| v.id.clone()).collect()
+}
+
+/// 接入就能看到队列，且队列顺序与库里一致。
+#[test]
+fn live_client_welcomes_with_queue() {
+    let (Some(exe), Some(hy)) = (worker_exe(), fake_hython()) else {
+        return;
+    };
+    let port = 17931;
+    let hip = fake_hip("client-welcome");
+    let (eng, erx, hub, _w) = rig("client-welcome", port, &exe, &hy);
+
+    eng.send(Cmd::SetJobs(vec![
+        job("k::6001@PC-A", &hip, &hy, FrameSet::parse("1-4").unwrap()),
+        job("k::6002@PC-A", &hip, &hy, FrameSet::parse("1-4").unwrap()),
+    ]));
+    let views = pump_to_snap(&erx, &hub, 2, Duration::from_secs(15));
+    assert_eq!(views.len(), 2, "引擎没把队列推出来");
+
+    let mut c = Client::connect(port, "PC-B", "");
+    let got = c.welcome(Duration::from_secs(10));
+    assert_eq!(got.len(), 2, "Welcome 里的队列条数不对：{got:?}");
+    assert_eq!(ids_of(&got), ids_of(&views), "顺序和服务端不一致");
+    eng.send(Cmd::Shutdown);
+}
+
+/// 两台机器先后提交：队列顺序 = 提交顺序，owner 各是各的。
+#[test]
+fn live_client_submit_keeps_order() {
+    let (Some(exe), Some(hy)) = (worker_exe(), fake_hython()) else {
+        return;
+    };
+    let port = 17932;
+    let hip = fake_hip("client-order");
+    let (eng, erx, hub, _w) = rig("client-order", port, &exe, &hy);
+    pump_to_snap(&erx, &hub, 0, Duration::from_millis(400));
+
+    let mut a = Client::connect(port, "PC-A", "");
+    a.welcome(Duration::from_secs(10));
+    let mut b = Client::connect(port, "PC-B", "");
+    b.welcome(Duration::from_secs(10));
+
+    let sa = a.submit(vec![
+        dto("k::6101@PC-A", "PC-A", &hip, &hy, "1-4"),
+        dto("k::6102@PC-A", "PC-A", &hip, &hy, "1-4"),
+        dto("k::6103@PC-A", "PC-A", &hip, &hy, "1-4"),
+    ]);
+    assert!(sa.0, "A 提交失败：{}", sa.1);
+    let sb = b.submit(vec![
+        dto("k::6104@PC-B", "PC-B", &hip, &hy, "1-4"),
+        dto("k::6105@PC-B", "PC-B", &hip, &hy, "1-4"),
+    ]);
+    assert!(sb.0, "B 提交失败：{}", sb.1);
+
+    let views = pump_to_snap(&erx, &hub, 5, Duration::from_secs(20));
+    let want = vec![
+        "k::6101@PC-A",
+        "k::6102@PC-A",
+        "k::6103@PC-A",
+        "k::6104@PC-B",
+        "k::6105@PC-B",
+    ];
+    assert_eq!(
+        ids_of(&views),
+        want.to_vec(),
+        "队列顺序不是提交顺序：{:?}",
+        ids_of(&views)
+    );
+    // owner 由服务端盖的是「连接报的主机名」，不是客户端自报的字段
+    assert_eq!(views[0].owner, "PC-A");
+    assert_eq!(views[4].owner, "PC-B");
+
+    eng.send(Cmd::Shutdown);
+}
+
+/// 别人的任务取消不掉——这是权限的核心，漏了 B 机就能删 A 机半夜的活。
+#[test]
+fn live_client_cannot_touch_others_jobs() {
+    let (Some(exe), Some(hy)) = (worker_exe(), fake_hython()) else {
+        return;
+    };
+    let port = 17933;
+    let hip = fake_hip("client-auth");
+    let (eng, erx, hub, _w) = rig("client-auth", port, &exe, &hy);
+    pump_to_snap(&erx, &hub, 0, Duration::from_millis(400));
+
+    let mut a = Client::connect(port, "PC-A", "");
+    a.welcome(Duration::from_secs(10));
+    let mut b = Client::connect(port, "PC-B", "");
+    b.welcome(Duration::from_secs(10));
+
+    let (ok, why) = a.submit(vec![dto("k::6201@PC-A", "PC-A", &hip, &hy, "1-4")]);
+    assert!(ok, "A 提交失败：{why}");
+    let views = pump_to_snap(&erx, &hub, 1, Duration::from_secs(15));
+    assert_eq!(views.len(), 1);
+
+    // B 试图取消 A 的任务
+    let (ok, why) = b.cancel(vec!["k::6201@PC-A".into()]);
+    assert!(!ok, "B 竟然能取消 A 的任务");
+    assert!(why.contains("别的机器") || why.contains("不是"), "拒绝理由不对：{why}");
+
+    // B 试图移除也不行
+    let (ok, _) = b.remove(vec!["k::6201@PC-A".into()]);
+    assert!(!ok, "B 竟然能移除 A 的任务");
+
+    // 任务还在，状态没被改动
+    let views = pump_to_snap(&erx, &hub, 1, Duration::from_secs(5));
+    assert_eq!(views.len(), 1, "任务被 B 弄没了：{:?}", ids_of(&views));
+    assert_ne!(views[0].status, JobStatus::Canceled.label());
+
+    eng.send(Cmd::Shutdown);
+}
+
+/// 自己的任务可以取消、也可以移除；移除后队列里就没有了。
+#[test]
+fn live_client_can_cancel_and_remove_own() {
+    let (Some(exe), Some(hy)) = (worker_exe(), fake_hython()) else {
+        return;
+    };
+    let port = 17934;
+    let hip = fake_hip("client-own");
+    let (eng, erx, hub, _w) = rig("client-own", port, &exe, &hy);
+    pump_to_snap(&erx, &hub, 0, Duration::from_millis(400));
+
+    let mut a = Client::connect(port, "PC-A", "");
+    a.welcome(Duration::from_secs(10));
+
+    let (ok, why) = a.submit(vec![
+        dto("k::6301@PC-A", "PC-A", &hip, &hy, "1-4"),
+        dto("k::6302@PC-A", "PC-A", &hip, &hy, "1-4"),
+    ]);
+    assert!(ok, "提交失败：{why}");
+    pump_to_snap(&erx, &hub, 2, Duration::from_secs(15));
+
+    // 取消自己的第一个（没开始跑，直接变「取消」）
+    let (ok, why) = a.cancel(vec!["k::6301@PC-A".into()]);
+    assert!(ok, "取消自己的任务失败了：{why}");
+
+    // 移除自己的第二个
+    let (ok, why) = a.remove(vec!["k::6302@PC-A".into()]);
+    assert!(ok, "移除自己的任务失败了：{why}");
+
+    // 队列最终只剩被取消的那个
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut last = Vec::new();
+    while Instant::now() < deadline {
+        last = pump_to_snap(&erx, &hub, 0, Duration::from_millis(500));
+        if last.len() == 1 && last[0].status == JobStatus::Canceled.label() {
+            break;
+        }
+    }
+    assert_eq!(
+        last.len(),
+        1,
+        "移除没生效，队列还有 {} 条：{:?}",
+        last.len(),
+        ids_of(&last)
+    );
+    assert_eq!(last[0].id, "k::6301@PC-A");
+    assert_eq!(last[0].status, JobStatus::Canceled.label());
+
+    eng.send(Cmd::Shutdown);
+}
+
+/// 老版本 worker（Hello 里没有 `role` 字段）仍然被当成 worker 接入——
+/// 这是「worker 机器不用跟着升级」的底线，退化了整批机器就得跟着换 exe。
+#[test]
+fn live_old_worker_without_role_still_joins() {
+    let port = 17935;
+    let Ok((hub, _rx)) = Hub::start(port, "") else {
+        return;
+    };
+    let s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+    let mut w = s.try_clone().unwrap();
+    // 手写 JSON：v2 时代的 Hello，没有 role 字段
+    let hello = format!(
+        "{{\"t\":\"hello\",\"seq\":0,\"ver\":{PROTO},\"host\":\"OLD-WS\",\"slots\":1,\
+          \"houdini\":[\"22.0.429\"],\"token\":\"\",\"resume\":[]}}"
+    );
+    let _ = writeln!(w, "{hello}");
+    let _ = w.flush();
+
+    let mut r = BufReader::new(s);
+    let mut line = String::new();
+    let _ = r.read_line(&mut line);
+    let msg: Msg = serde_json::from_str(line.trim()).expect("回的不是 JSON");
+    assert!(
+        matches!(msg, Msg::Welcome { .. }),
+        "老 worker 没被当成 worker 接入：{msg:?}"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && hub.online_count() == 0 {
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(hub.online_count(), 1, "老 worker 没进在线池");
+    hub.stop();
+}
+
+// ───────────────────── 操作端链路（client.rs）─────────────────────
+//
+// 上面那批用例测的是「Hub ↔ worker」，这里测「操作端 ↔ 调度中心」：
+// 真实 Engine + 真实 Hub + 真 `client::Client`（不过是同进程内的对象，
+// 不需要另起 GUI 进程——操作端本身没有窗口逻辑，链路全在 client.rs 里）。
+
+/// 一直抽事件直到 `Link{connected}` 等于 want，返回途中攒下的日志。
+fn wait_link(rx: &Receiver<Event>, want: bool, wait: Duration) -> (bool, Vec<String>) {
+    let deadline = Instant::now() + wait;
+    let mut logs = Vec::new();
+    while Instant::now() < deadline {
+        if let Ok(ev) = rx.recv_timeout(Duration::from_millis(100)) {
+            match ev {
+                Event::Link { connected, .. } if connected == want => return (true, logs),
+                Event::Log(l) => logs.push(l),
+                _ => {}
+            }
+        }
+    }
+    (false, logs)
+}
+
+/// 抽事件直到队列里出现某个 id；返回 (找到了吗, 那次快照)。
+fn wait_job(rx: &Receiver<Event>, id: &str, wait: Duration) -> (bool, Vec<JobView>, Vec<String>) {
+    let deadline = Instant::now() + wait;
+    let mut logs = Vec::new();
+    let mut last = Vec::new();
+    while Instant::now() < deadline {
+        if let Ok(ev) = rx.recv_timeout(Duration::from_millis(100)) {
+            match ev {
+                Event::Queue(v) => {
+                    last = v;
+                    if last.iter().any(|j| j.id == id) {
+                        return (true, last, logs);
+                    }
+                }
+                Event::Log(l) => logs.push(l),
+                _ => {}
+            }
+        }
+    }
+    (false, last, logs)
+}
+
+/// 起一套「引擎 + Hub」，返回引擎（操作端提交要落到它上面）。
+///
+/// 这里必须自己当一遍「界面的角色」：真程序里 `Event::Queue` 会被事件泵
+/// 喂给 `hub.push_snapshot()`，操作端才看得到队列。少了这一步，引擎把任务
+/// 加进去了，快照却永远是空的。
+fn scheduler(tag: &str, port: u16) -> (Engine, Arc<Hub>) {
+    let dir = std::env::temp_dir().join("hrq-live").join(tag).join("appdata");
+    let _ = std::fs::remove_dir_all(&dir);
+    let db = Db::open_at(&dir.join("state.db")).unwrap();
+    let (etx, erx) = std::sync::mpsc::channel::<Event>();
+    let eng = Engine::spawn(etx, db);
+    let (hub, hrx) = Hub::start(port, "").expect("起不来 Hub");
+    {
+        let hub = hub.clone();
+        thread::spawn(move || {
+            for ev in erx {
+                if let Event::Queue(views) = ev {
+                    let running = views
+                        .iter()
+                        .any(|v| v.status == JobStatus::Running.label());
+                    hub.push_snapshot(&views, running);
+                }
+            }
+        });
+    }
+    eng.send(Cmd::AttachHub(hub.clone(), hrx));
+    (eng, hub)
+}
+
+/// 操作端连上 → 拿到快照 → 提交一个任务 → 快照里出现它，且 owner 是本机。
+#[test]
+fn live_client_link_submits_into_shared_queue() {
+    let port = 17941;
+    let hip = fake_hip("client-submit");
+    let (eng, hub) = scheduler("client-submit", port);
+
+    let (ctx, crx) = std::sync::mpsc::channel::<Event>();
+    let c = crate::client::Client::start(
+        format!("127.0.0.1:{port}"),
+        String::new(),
+        "PC-T".into(),
+        ctx,
+    );
+    let (ok, logs) = wait_link(&crx, true, Duration::from_secs(15));
+    assert!(ok, "操作端没连上：{}", logs.join("\n"));
+    assert!(c.is_connected());
+
+    let spec = JobSpec {
+        id: format!("sh010::/out/geo_cache@PC-T"),
+        owner: String::new(), // 客户端自报会被服务端覆盖，这里故意留空
+        project_key: "sh010".into(),
+        hip: hip.clone(),
+        hython: fake_hython().unwrap(),
+        houdini: "22.0.429".into(),
+        shot: "sh010".into(),
+        node_path: "/out/geo_cache".into(),
+        node_type: "rop_geometry".into(),
+        category: Category::Cache,
+        output: "$HIP/geo/cache.$F4.bgeo.sc".into(),
+        frames: FrameSet::parse("1001-1010").unwrap(),
+        sequential: false,
+    };
+    c.submit(&[spec]);
+
+    let (found, views, logs2) = wait_job(&crx, "sh010::/out/geo_cache@PC-T", Duration::from_secs(15));
+    assert!(found, "提交的任务没进队列：{}", logs2.join("\n"));
+    let v = views.iter().find(|j| j.id == "sh010::/out/geo_cache@PC-T").unwrap();
+    assert_eq!(v.owner, "PC-T", "owner 没被服务端盖章成提交者");
+    assert_eq!(v.spec_frames, "1001-1010", "帧集合没带过去：{}", v.spec_frames);
+
+    // 「取消全部」只能取消自己的：快照里只有自己这一条
+    assert_eq!(c.my_jobs(), vec!["sh010::/out/geo_cache@PC-T".to_string()]);
+    eng.send(Cmd::Shutdown);
+    hub.stop();
+}
+
+/// 越权：B 机取消 A 机提交的任务，必须被拒绝（靠 Ack 回话）。
+#[test]
+fn live_client_link_cannot_cancel_others() {
+    let port = 17942;
+    let hip = fake_hip("client-deny");
+    let (eng, hub) = scheduler("client-deny", port);
+
+    let (atx, arx) = std::sync::mpsc::channel::<Event>();
+    let a = crate::client::Client::start(format!("127.0.0.1:{port}"), String::new(), "PC-A".into(), atx);
+    assert!(wait_link(&arx, true, Duration::from_secs(15)).0, "A 没连上");
+
+    let (btx, brx) = std::sync::mpsc::channel::<Event>();
+    let b = crate::client::Client::start(format!("127.0.0.1:{port}"), String::new(), "PC-B".into(), btx);
+    assert!(wait_link(&brx, true, Duration::from_secs(15)).0, "B 没连上");
+
+    let id = "sh010::/out/geo_cache@PC-A";
+    a.submit(&[JobSpec {
+        id: id.into(),
+        owner: String::new(),
+        project_key: "sh010".into(),
+        hip,
+        hython: fake_hython().unwrap(),
+        houdini: "22.0.429".into(),
+        shot: "sh010".into(),
+        node_path: "/out/geo_cache".into(),
+        node_type: "rop_geometry".into(),
+        category: Category::Cache,
+        output: "$HIP/geo/cache.$F4.bgeo.sc".into(),
+        frames: FrameSet::parse("1001-1005").unwrap(),
+        sequential: false,
+    }]);
+    assert!(wait_job(&arx, id, Duration::from_secs(15)).0, "A 的任务没进队列");
+    assert!(wait_job(&brx, id, Duration::from_secs(15)).0, "B 没看到 A 的任务");
+
+    b.cancel(vec![id.to_string()]);
+    // 等 B 收到「被拒」的日志
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut said_no = false;
+    while Instant::now() < deadline && !said_no {
+        if let Ok(ev) = brx.recv_timeout(Duration::from_millis(100)) {
+            if let Event::Log(l) = ev {
+                if l.contains("拒绝") || l.contains("只能由提交者") {
+                    said_no = true;
+                }
+            }
+        }
+    }
+    assert!(said_no, "B 越权取消 A 的任务，服务端没有拒绝");
+    // 任务还在（没被真的取消掉）
+    assert!(b.my_jobs().is_empty(), "B 不该有任何自己的任务");
+
+    eng.send(Cmd::Shutdown);
+    hub.stop();
+}
+
+/// 调度中心没了再起来：操作端应该自己退避重连并重新拿到快照。
+#[test]
+fn live_client_link_reconnects_after_master_restart() {
+    let port = 17943;
+    let (eng, hub) = scheduler("client-reconnect", port);
+
+    let (ctx, crx) = std::sync::mpsc::channel::<Event>();
+    let c = crate::client::Client::start(format!("127.0.0.1:{port}"), String::new(), "PC-R".into(), ctx);
+    assert!(wait_link(&crx, true, Duration::from_secs(15)).0, "第一次没连上");
+
+    // 关掉调度中心 → 客户端应该发现断开
+    hub.stop();
+    let (down, logs) = wait_link(&crx, false, Duration::from_secs(10));
+    assert!(down, "调度中心关了，操作端还以为连着：{}", logs.join("\n"));
+
+    // 起来一个新的（同端口）。accept 循环要一点时间才会放掉端口，重试几轮
+    let mut hub2 = None;
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < deadline {
+        if let Ok((h, hrx)) = Hub::start(port, "") {
+            eng.send(Cmd::AttachHub(h.clone(), hrx));
+            hub2 = Some(h);
+            break;
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+    let Some(hub2) = hub2 else {
+        panic!("同端口起不来第二个调度中心（端口没释放）");
+    };
+
+    // 客户端退避是 1s → 2s → 4s…，给足时间自己回来
+    let (up, logs) = wait_link(&crx, true, Duration::from_secs(20));
+    assert!(up, "调度中心回来了，操作端没自动重连：{}", logs.join("\n"));
+    assert!(c.is_connected());
+
+    eng.send(Cmd::Shutdown);
+    hub2.stop();
 }
