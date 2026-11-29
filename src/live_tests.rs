@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::remote::{AssignReq, DoneKind, Hub, HubEvent, Msg, WorkerView, PROTO};
+use crate::remote::{AssignReq, DoneKind, Hub, HubEvent, LocalWorker, Msg, WorkerView, PROTO};
 
 struct Proc(Child);
 
@@ -1260,4 +1260,148 @@ fn live_client_link_reconnects_after_master_restart() {
 
     eng.send(Cmd::Shutdown);
     hub2.stop();
+}
+
+/// 等设备列表里某台机器的槽位变成指定值。
+fn wait_slots(
+    hub: &Arc<Hub>,
+    rx: &Receiver<HubEvent>,
+    host: &str,
+    want: u32,
+    wait: Duration,
+) -> bool {
+    let deadline = Instant::now() + wait;
+    while Instant::now() < deadline {
+        if hub
+            .views()
+            .iter()
+            .any(|v| v.host == host && v.online && v.slots == want)
+        {
+            return true;
+        }
+        let _ = rx.recv_timeout(Duration::from_millis(200));
+    }
+    false
+}
+
+/// 等某台机器掉线。
+fn wait_offline(rx: &Receiver<HubEvent>, host: &str, wait: Duration) -> bool {
+    let deadline = Instant::now() + wait;
+    while Instant::now() < deadline {
+        if let Ok(HubEvent::Offline { host: h, .. }) = rx.recv_timeout(Duration::from_millis(200))
+        {
+            if h == host {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 「本机加入渲染队列」那条 worker 连接（操作端模式下由界面开出来）。
+///
+/// 不测渲染——`--worker` 子进程的用例已经覆盖了同一条执行链路。这里盯的是
+/// **生命周期**：起得来、报的名字是调用方给的、改并发会同步给主控、
+/// 关掉能断干净、而且能再开一次（用户会反复点这个开关）。
+#[test]
+fn live_local_worker_join_stop_rejoin() {
+    let port = 17944;
+    let Ok((hub, rx)) = Hub::start(port, "TKL") else {
+        eprintln!("端口 {port} 被占用，跳过");
+        return;
+    };
+    let addr = format!("127.0.0.1:{port}");
+
+    let w = LocalWorker::spawn(&addr, 2, "TKL", "OPS-PC");
+    let v = wait_online(&rx, Duration::from_secs(20)).expect("本机 worker 没上线");
+    // 名字必须用调用方给的：操作端提交任务时记的 owner 也是它，
+    // 两边不一致的话设备面板和任务卡片看着像两台机器
+    assert_eq!(v.host, "OPS-PC");
+    assert_eq!(v.slots, 2);
+
+    // 改并发：主控要立刻按新数派活，否则改小之后它还会照旧往这台压块
+    w.set_slots(3);
+    assert!(
+        wait_slots(&hub, &rx, "OPS-PC", 3, Duration::from_secs(10)),
+        "槽位没同步给主控：{:?}",
+        hub.views()
+            .iter()
+            .map(|v| (v.host.clone(), v.slots))
+            .collect::<Vec<_>>()
+    );
+
+    w.stop();
+    assert!(
+        wait_offline(&rx, "OPS-PC", Duration::from_secs(10)),
+        "关掉开关后连接没断"
+    );
+    assert!(!hub.views().iter().any(|v| v.host == "OPS-PC" && v.online));
+
+    // 再开一次：同端口、同名重连，设备列表不能因此多出一行
+    let w2 = LocalWorker::spawn(&addr, 1, "TKL", "OPS-PC");
+    assert!(
+        wait_online(&rx, Duration::from_secs(20)).is_some(),
+        "重新加入没上线"
+    );
+    let rows = hub.views().iter().filter(|v| v.host == "OPS-PC").count();
+    assert_eq!(rows, 1, "重连后设备列表多了一行：{rows}");
+    w2.stop();
+    hub.stop();
+}
+
+/// 本机退出渲染队列：帧全派给远端，本机一条都不跑。
+///
+/// 这是「本机是否加入渲染队列」的语义保证——关掉之后本机只当调度台，
+/// 不能再偷偷起 hython。所以既查标签（不含本机），也查日志（没有本地「开始：」）。
+#[test]
+fn live_local_opt_out_runs_only_on_workers() {
+    let (Some(exe), Some(hy)) = (worker_exe(), fake_hython()) else {
+        return;
+    };
+    let hip = fake_hip("optout");
+    let (eng, erx, _hub, _w) = rig("optout", 17946, &exe, &hy);
+    // 关本地算力要在提交之前：之后就只看远端
+    eng.send(Cmd::SetLocalJoin(false));
+    let frames = FrameSet::parse("9801-9820").unwrap();
+    eng.send(Cmd::SetJobs(vec![job("k::5600", &hip, &hy, frames)]));
+    eng.send(Cmd::Start);
+
+    let (views, logs) = pump_until(&erx, JobStatus::Success, Duration::from_secs(180));
+    let j = views.first().expect("队列空了");
+    assert_eq!(
+        j.status,
+        JobStatus::Success.label(),
+        "日志：\n{}",
+        logs.join("\n")
+    );
+    assert_eq!(j.frames, "20 / 20 帧");
+    assert_ne!(j.host, "多机 2", "本机也出力了：标签 {}", j.host);
+
+    let text = logs.join("\n");
+    assert!(text.contains("派给"), "没有派给远端的记录：\n{text}");
+    assert!(
+        !text.contains("开始："),
+        "本机退出队列后还在本地跑：\n{text}"
+    );
+    eng.send(Cmd::Shutdown);
+}
+
+/// 口令不对时本机 worker 只停自己，不能把界面进程带走。
+/// 这两处原本是 `process::exit(2/3)`：跑成 `--worker` 没问题，但同一条代码
+/// 现在也跑在界面进程里，exit 一下用户整个程序就没了。
+#[test]
+fn live_local_worker_wrong_token_does_not_kill_caller() {
+    let port = 17945;
+    let Ok((hub, rx)) = Hub::start(port, "RIGHT") else {
+        eprintln!("端口 {port} 被占用，跳过");
+        return;
+    };
+    let _w = LocalWorker::spawn(&format!("127.0.0.1:{port}"), 1, "WRONG", "OPS-BAD");
+    // 主控会拒（发 Denied）并断开；这个测试进程还活着就是通过
+    let _ = wait_online(&rx, Duration::from_secs(5));
+    assert!(
+        !hub.views().iter().any(|v| v.host == "OPS-BAD"),
+        "口令不对的机器不该出现在设备列表里"
+    );
+    hub.stop();
 }

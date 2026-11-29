@@ -163,6 +163,15 @@ worker（同一 exe --worker [--connect host:port|auto]）→ 拨号（或听广
 - **按机器速度加权**：`meta.perf` 两级键 `job|host` 与 `job`，
   权重 = `中位帧耗时 / 本机帧耗时`（clamp 0.25–4）；只有 ≥2 台有实测才加权，否则平均分。
 - **机器标签落库**：`jobs.host`（逗号分隔）。卡片显示靠 `Rt.hosts`，启动时从库里读回。
+- **「本机加入渲染队列」是独立开关**（2026.3.1，设备面板里）：只管本机贡献不贡献算力，
+  **提交权恒开**。调度中心关掉 = `Cmd::SetLocalJoin(false)`，引擎跳过本地 lane、份额算 0；
+  操作端打开 = 额外跑一条 `remote::LocalWorker`（`role=Worker` 连接连同一个主控），
+  复用 `--worker` 整条链路，所以一台机器能既提交又干活，不用开第二个进程。
+  **`LocalWorker` 跑在界面进程里，`serve_as_worker` 里绝不能 `process::exit`**——口令错/协议不符
+  只停这条连接、把原因返回上一层（`WorkerExit::Denied`，退出码仍由 `run_worker_role` 决定）。
+  `run_worker` 靠 `stop` 位 + 700ms 读超时实现可中断；`LocalWorker::stop()` 故意不 join
+  （UI 线程等一秒等于假死）。改并发要发 `Msg::SlotsChanged`：主控按自己记的槽位派活，
+  不通知的话改小之后它照旧往这台压块。
 - **没挂 Hub 时整条多机路径不执行**，单机行为与旧版完全一致（改动时守住这条）。
 
 worker 侧两个坑：

@@ -86,6 +86,8 @@ impl Backend {
             | Cmd::RefreshWorkers
             | Cmd::WorkerSlots(..)
             | Cmd::WorkerPause(..)
+            // 操作端的本机算力由 LocalWorker 那条 worker 连接表达，不经过引擎
+            | Cmd::SetLocalJoin(_)
             | Cmd::Shutdown => {}
         }
     }
@@ -129,6 +131,9 @@ struct App {
     jobs: Vec<JobSpec>,
     /// 引擎回推的任务快照
     views: Vec<JobView>,
+    /// 最近一次设备快照（Hub 推的 worker 列表）。设备面板刷新时要用它重拼，
+    /// 否则改「本机加入渲染队列」之后本机那一行还停在旧文案上。
+    workers: Vec<remote::WorkerView>,
     /// 已入队节点：job_id -> 状态
     queued: HashMap<String, JobStatus>,
     /// 节点帧范围覆盖：job_id -> 帧集合（可以是 1052,1055,1065-1070 这种不连续帧）
@@ -152,6 +157,15 @@ struct App {
     back: Backend,
     /// 多机 Hub。开着的时候队列快照要顺手推给操作端。
     multi: Rc<RefCell<Option<Arc<remote::Hub>>>>,
+    /// 「本机加入渲染队列」开关。只决定本机是否贡献算力，与「能不能提交任务」无关。
+    join_pool: bool,
+    /// 操作端模式下由这个开关起出来的那条 worker 连接（调度中心/单机用不到）。
+    ///
+    /// 为什么操作端要单独起一条连接：它的 `Backend::Net` 没有引擎，本地就没有
+    /// 执行能力；让它以 worker 身份连同一个主控，派活/回报/掉线退回全走现成链路。
+    local_worker: Rc<RefCell<Option<remote::LocalWorker>>>,
+    /// 操作端要连的调度中心地址（起本机 worker 时复用同一个）。
+    peer_addr: Option<String>,
     /// 操作端与调度中心的连接状态（本地模式下恒为「不适用」）
     link: LinkState,
     /// 操作端攒着待提交的任务：勾一批节点只发一个请求，别一个节点一条 TCP 消息
@@ -207,6 +221,73 @@ fn flush_log(ui: &AppWindow, app: &mut App) {
 }
 
 // ───────────────────────── 模型刷新 ─────────────────────────
+
+/// 设备面板的列表：本机一行 + 所有已接入的 worker。
+///
+/// 本机那一行不来自 Hub（Hub 只装对端），得单独拼出来。**每次都要重拼**：
+/// 「本机加入渲染队列」一关，这一行要立刻从「本地」变「未参与」——
+/// 不然面板顶部写着「未加入」、列表里还写着「本地 1 槽」，自相矛盾。
+fn rebuild_devices(ui: &AppWindow, app: &App) {
+    let views = &app.workers;
+    let online = views.iter().filter(|v| v.online).count();
+    // 顶栏显示「设备 N」：N 含本机自己
+    ui.set_device_label(format!("设备 {}", online + 1).into());
+    let me = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "本机".into());
+    let local_ver = app
+        .installs
+        .first()
+        .map(|i| i.version.clone())
+        .unwrap_or_default();
+    let mut list: Vec<Device> = Vec::with_capacity(views.len() + 1);
+    list.push(Device {
+        id: 0,
+        host: format!("{me}（本机）").into(),
+        state: if app.join_pool { "本地" } else { "未参与" }.into(),
+        slots: format!("{} 槽", app.concurrency).into(),
+        n_slots: app.concurrency as i32,
+        houdini: local_ver.into(),
+        job: "".into(),
+        // 5 = 本机（中性绿），4 = 停用（黄）：未参与渲染时用后者，一眼看得出没出力
+        tone: if app.join_pool { 5 } else { 4 },
+        paused: false,
+        can_edit: false,
+    });
+    for v in views.iter() {
+        list.push(Device {
+            id: v.id as i32,
+            host: v.host.clone().into(),
+            state: if !v.online {
+                "离线".into()
+            } else if v.paused {
+                "停用".into()
+            } else {
+                format!("{}/{}", v.busy, v.slots).into()
+            },
+            slots: format!("{} 槽", v.slots).into(),
+            n_slots: v.slots as i32,
+            houdini: v.houdini.clone().into(),
+            job: if v.online && !v.chunk.is_empty() {
+                format!("{}  [{}]", short_job(&v.job), v.chunk).into()
+            } else if v.online && v.paused {
+                "不接新活".into()
+            } else if v.online {
+                "空闲".into()
+            } else {
+                "".into()
+            },
+            tone: if !v.online {
+                0
+            } else if v.paused {
+                4
+            } else {
+                2
+            },
+            paused: v.paused,
+            can_edit: v.online,
+        });
+    }
+    ui.set_devices(ModelRc::new(VecModel::from(list)));
+}
 
 fn rebuild_shots(ui: &AppWindow, app: &App) {
     let shots: Vec<Shot> = app
@@ -1607,6 +1688,22 @@ fn main() -> Result<(), slint::PlatformError> {
     // 启动则自动开。口令没给就自动生成一个，避免同网段的人随手连上来领活。
     let multi: Rc<RefCell<Option<Arc<remote::Hub>>>> = Rc::new(RefCell::new(None));
 
+    // 「本机加入渲染队列」默认值：
+    // - 操作端：库里记的偏好，默认 false（它过去 slots=0 不干活，保持升级前后一致）；
+    // - `--listen` 起的调度中心：库里记的偏好，默认 true；
+    // - 单机：恒 true。本地 lane 就是唯一的算力，关掉队列永远不动，
+    //   所以这时库里的值不采信（用户上次可能在操作端上关过它）。
+    let join_pool = {
+        let saved = ui_db.get_meta("join_pool").map(|v| v == "1");
+        if target.is_some() {
+            saved.unwrap_or(false)
+        } else if listen_port().is_some() {
+            saved.unwrap_or(true)
+        } else {
+            true
+        }
+    };
+
     let (evt_tx, evt_rx) = mpsc::channel::<Event>();
     let back = match &target {
         Some(addr) => {
@@ -1628,6 +1725,7 @@ fn main() -> Result<(), slint::PlatformError> {
         node_rows: Rc::new(VecModel::from(Vec::<OutNode>::new())),
         jobs,
         views: Vec::new(),
+        workers: Vec::new(),
         queued: HashMap::new(),
         ranges,
         draft: None,
@@ -1645,6 +1743,9 @@ fn main() -> Result<(), slint::PlatformError> {
         drag_hover: false,
         back,
         multi: multi.clone(),
+        join_pool,
+        local_worker: Rc::new(RefCell::new(None)),
+        peer_addr: target.clone(),
         link: LinkState {
             // 操作端启动时先显示「连接中」，连上后由 Event::Link 改写
             connected: false,
@@ -1693,6 +1794,94 @@ fn main() -> Result<(), slint::PlatformError> {
         "多机未开启：点「开启多机」，其他机器即可接入（默认端口 7878）".into(),
     );
 
+    /// 把「本机加入渲染队列」的当前状态刷到界面。
+    ///
+    /// 三处会变：开关本身、多机开/关（决定这个开关能不能动）、并发（槽位数）。
+    /// 各写一遍必然分叉，所以统一从这里出。
+    fn refresh_join_ui(
+        ui: &AppWindow,
+        app: &Rc<RefCell<App>>,
+        multi: &Rc<RefCell<Option<Arc<remote::Hub>>>>,
+    ) {
+        let a = app.borrow();
+        let multi_on = multi.borrow().is_some();
+        // 单机模式没有别的算力可接，关掉只会让队列永远不动，所以不给关
+        let available = a.back.is_client() || multi_on;
+        ui.set_join_pool(a.join_pool);
+        ui.set_join_pool_available(available);
+        let hint = if !available {
+            "单机模式：本机就是唯一的算力，不能关闭".to_string()
+        } else if !a.join_pool {
+            "未加入：只提交任务，不参与渲染".to_string()
+        } else if a.installs.is_empty() {
+            "已加入：本机没检测到 Houdini，只能接安装版本匹配的任务".to_string()
+        } else {
+            format!("已加入：{} 槽，其他机器会把帧派过来", a.concurrency)
+        };
+        ui.set_join_pool_hint(hint.into());
+    }
+
+    // 一个闭包统管开关：落库 → 切执行侧 → 刷新界面。
+    let apply_join: Rc<dyn Fn(bool)> = {
+        let ui_weak = ui.as_weak();
+        let app = app.clone();
+        let multi = multi.clone();
+        let token = token_of_args();
+        Rc::new(move |on: bool| {
+            let (is_client, peer, n) = {
+                let a = app.borrow();
+                (a.back.is_client(), a.peer_addr.clone(), a.concurrency as u32)
+            };
+            // 只在真的切换时落库。启动恢复也要走这个闭包（操作端得把 worker 起起来），
+            // 但那时 join_pool 已经等于 on——若无条件写库，单机模式启动一次就会把
+            // 「调度中心上次关掉本机算力」的偏好刷回 1。
+            if app.borrow().join_pool != on {
+                let a = app.borrow();
+                a.ui_db.set_meta("join_pool", if on { "1" } else { "0" });
+            }
+            app.borrow_mut().join_pool = on;
+
+            if is_client {
+                // 操作端的 `Backend::Net` 没有引擎：本机想干活只能以 worker 身份
+                // 连同一个主控。派活、回报、掉线退回全走现成链路，一行不用改。
+                let slot = app.borrow().local_worker.clone();
+                let mut slot = slot.borrow_mut();
+                if on {
+                    if slot.is_none() {
+                        if let Some(addr) = peer.clone() {
+                            *slot = Some(remote::LocalWorker::spawn(&addr, n, &token, &my_host()));
+                        }
+                    } else if let Some(w) = slot.as_ref() {
+                        w.set_slots(n);
+                    }
+                } else if let Some(w) = slot.take() {
+                    w.stop();
+                }
+            } else {
+                // 调度中心 / 单机：关掉本机 lane，活就只派远端
+                app.borrow().back.send(Cmd::SetLocalJoin(on));
+            }
+
+            if let Some(ui) = ui_weak.upgrade() {
+                refresh_join_ui(&ui, &app, &multi);
+                // 本机那一行要立刻变成「未参与」/「本地」
+                rebuild_devices(&ui, &app.borrow());
+            }
+            push_log(
+                &mut app.borrow_mut(),
+                format!(
+                    "{}  {}",
+                    pyproc::now_hms(),
+                    if on {
+                        "本机已加入渲染队列"
+                    } else {
+                        "本机已退出渲染队列"
+                    }
+                ),
+            );
+        })
+    };
+
     let start_multi: Rc<dyn Fn()> = {
         let ui_weak = ui.as_weak();
         let app = app.clone();
@@ -1728,6 +1917,8 @@ fn main() -> Result<(), slint::PlatformError> {
                             format!("监听 0.0.0.0:{multi_port} · worker：{}", hub.join_hint())
                                 .into(),
                         );
+                        // 多机一开，本机这个开关才可动
+                        refresh_join_ui(&ui, &app, &multi);
                     }
                     push_log(
                         &mut app.borrow_mut(),
@@ -1754,15 +1945,22 @@ fn main() -> Result<(), slint::PlatformError> {
         let ui_weak = ui.as_weak();
         let app = app.clone();
         let multi = multi.clone();
+        let apply = apply_join.clone();
         Rc::new(move || {
             let Some(hub) = multi.borrow_mut().take() else {
                 return;
             };
             hub.stop();
             app.borrow().back.send(Cmd::DetachHub);
+            // 回到单机：本机 lane 是唯一算力，之前关掉的必须打开，否则队列停着没人跑
+            if !app.borrow().join_pool {
+                apply(true);
+            }
             if let Some(ui) = ui_weak.upgrade() {
                 ui.set_multi_on(false);
                 ui.set_device_hint("多机未开启：点「开启多机」重新接入".into());
+                // 关多机 = 回单机：本机 lane 是唯一算力，开关自动回到「已加入」
+                refresh_join_ui(&ui, &app, &multi);
             }
             push_log(
                 &mut app.borrow_mut(),
@@ -1785,6 +1983,13 @@ fn main() -> Result<(), slint::PlatformError> {
         } else {
             start_multi();
         }
+    }
+
+    // 恢复「本机加入渲染队列」：操作端在这里把 worker 连接起起来；
+    // 本地角色把引擎的本地 lane 对齐到开关值（单机时是恒开的，等于没动）。
+    {
+        let on = app.borrow().join_pool;
+        apply_join(on);
     }
 
     {
@@ -2289,6 +2494,11 @@ fn main() -> Result<(), slint::PlatformError> {
             // 界面传的是真实并发数（不是下拉下标），1/4/6/8 这类不连续的值才对得上
             a.concurrency = (n.max(0) as usize).max(1);
             a.back.send(Cmd::SetConcurrency(a.concurrency));
+            // 本机以 worker 身份参与时，槽位就是这个数（操作端模式下起的那条连接）
+            let lw = a.local_worker.clone();
+            if let Some(w) = lw.borrow().as_ref() {
+                w.set_slots(a.concurrency as u32);
+            }
         });
     }
 
@@ -2337,6 +2547,21 @@ fn main() -> Result<(), slint::PlatformError> {
             app.borrow()
                 .back
                 .send(Cmd::WorkerPause(id.max(0) as usize, paused));
+        });
+    }
+
+    {
+        // 设备面板上的「本机加入渲染队列」。界面那边只翻属性，真正的起停在这里——
+        // 起 worker 连接 / 切本地 lane 都要碰运行时，Slint 侧做不了。
+        let ui_weak = ui.as_weak();
+        let apply = apply_join.clone();
+        ui.on_toggle_join_pool(move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            // 置灰时也点得动（Chip 没有 disabled 态），这里再挡一次
+            if !ui.get_join_pool_available() {
+                return;
+            }
+            apply(!ui.get_join_pool());
         });
     }
 
@@ -2511,64 +2736,8 @@ fn main() -> Result<(), slint::PlatformError> {
                             if let Some(h) = a.multi.borrow().as_ref() {
                                 h.push_workers(views.clone());
                             }
-                            let online = views.iter().filter(|v| v.online).count();
-                            // 顶栏显示「设备 N」：N 含本机自己
-                            ui.set_device_label(format!("设备 {}", online + 1).into());
-                            let me = std::env::var("COMPUTERNAME")
-                                .unwrap_or_else(|_| "本机".into());
-                            let local_ver = a
-                                .installs
-                                .first()
-                                .map(|i| i.version.clone())
-                                .unwrap_or_default();
-                            let mut list: Vec<Device> = Vec::with_capacity(views.len() + 1);
-                            list.push(Device {
-                                id: 0,
-                                host: format!("{me}（本机）").into(),
-                                state: "本地".into(),
-                                slots: format!("{} 槽", a.concurrency).into(),
-                                n_slots: a.concurrency as i32,
-                                houdini: local_ver.into(),
-                                job: "".into(),
-                                tone: 5,
-                                paused: false,
-                                can_edit: false,
-                            });
-                            for v in views.iter() {
-                                list.push(Device {
-                                    id: v.id as i32,
-                                    host: v.host.clone().into(),
-                                    state: if !v.online {
-                                        "离线".into()
-                                    } else if v.paused {
-                                        "停用".into()
-                                    } else {
-                                        format!("{}/{}", v.busy, v.slots).into()
-                                    },
-                                    slots: format!("{} 槽", v.slots).into(),
-                                    n_slots: v.slots as i32,
-                                    houdini: v.houdini.clone().into(),
-                                    job: if v.online && !v.chunk.is_empty() {
-                                        format!("{}  [{}]", short_job(&v.job), v.chunk).into()
-                                    } else if v.online && v.paused {
-                                        "不接新活".into()
-                                    } else if v.online {
-                                        "空闲".into()
-                                    } else {
-                                        "".into()
-                                    },
-                                    tone: if !v.online {
-                                        0
-                                    } else if v.paused {
-                                        4
-                                    } else {
-                                        2
-                                    },
-                                    paused: v.paused,
-                                    can_edit: v.online,
-                                });
-                            }
-                            ui.set_devices(ModelRc::new(VecModel::from(list)));
+                            a.workers = views;
+                            rebuild_devices(&ui, &a);
                         }
                         Event::Link {
                             connected,
@@ -2770,6 +2939,9 @@ fn main() -> Result<(), slint::PlatformError> {
                         }
                         "toggle-multi" => ui.invoke_toggle_multi(),
                         "toggle-devices" => ui.invoke_toggle_devices(),
+                        // 本机加入/退出渲染队列。属性置灰时回调本身会挡掉，
+                        // 所以这条只在「开了多机」的实例上有效果
+                        "toggle-join-pool" => ui.invoke_toggle_join_pool(),
                         other => eprintln!("未知的调试回调: {other}"),
                     }
                 }

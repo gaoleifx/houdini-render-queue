@@ -142,6 +142,11 @@ pub enum Msg {
     Denied { seq: u64, why: String },
     /// worker → master：我空着，有活给我
     Claim { seq: u64, busy: u32, free: u32 },
+    /// worker → master：本机槽位数变了（界面上改「并发」）。
+    ///
+    /// 只有界面进程里的 worker（`LocalWorker`）会发：`--worker` 的槽位由主控
+    /// 用 `Slots` 下发。老主控不认识这个消息，`_ => {}` 忽略，不影响它跑。
+    SlotsChanged { seq: u64, slots: u32 },
     /// master → worker：给你一块
     Assign {
         seq: u64,
@@ -969,6 +974,19 @@ impl Hub {
                         w.online = true;
                     }
                 }
+                Msg::SlotsChanged { slots: n, .. } => {
+                    // 界面进程里的 worker（操作端开了「本机加入渲染队列」）改了并发。
+                    // 主控按自己记的槽位派活，不同步的话改小之后它照旧往这台压块。
+                    {
+                        let mut p = self.pool.lock().unwrap();
+                        if let Some(w) = p.workers.iter_mut().find(|w| Some(w.id) == worker_id) {
+                            w.slots = n.clamp(1, 16);
+                            w.last_beat = Instant::now();
+                            w.online = true;
+                        }
+                    }
+                    let _ = tx.send(HubEvent::Changed);
+                }
                 Msg::Accept { job, chunk, .. } => {
                     let _ = tx.send(HubEvent::Log(format!("{host} 接受 {job} [{chunk}]")));
                 }
@@ -1618,59 +1636,184 @@ impl Link {
 /// 本机在跑的块 → 帧列表。跨连接保留：重连时整份报给主控接管。
 type Running = Arc<Mutex<HashMap<(String, String), Vec<i32>>>>;
 
-/// worker 主循环：拨号 → 干活 → 断线重连。永不返回。
+/// `--worker` 角色：纯算力进程，接管整个进程直到被杀。
+///
+/// 真正的循环在 `run_worker` 里，这里只负责「独立进程」特有的两件事：
+/// 开控制台、按退出原因给退出码。
+pub fn run_worker_role(target: &str, slots: u32, token: &str) -> ! {
+    ensure_console();
+    let stop = Arc::new(AtomicBool::new(false));
+    let slots = Arc::new(AtomicU32::new(slots.max(1)));
+    let link: Arc<Link> = Arc::new(Link::default());
+    match run_worker(target, slots, token, &stop, &host_of_me(), link) {
+        WorkerExit::Denied(why, code) => {
+            wlog(&format!("[HRQ worker] 主控拒绝接入：{why}"));
+            std::process::exit(code);
+        }
+        _ => std::process::exit(0),
+    }
+}
+
+/// 本机以「算力节点」身份参与渲染队列时，界面进程里跑的那条后台连接。
+///
+/// 与 `--worker` 共用同一条实现（`run_worker`），区别只有两点：
+/// 1. 跑在界面进程里，所以**绝不能** `process::exit`——被拒/协议不符只停这条连接；
+/// 2. 句柄可以收回来，开关一关就退出，不用留个孤儿进程在后台占槽。
+pub struct LocalWorker {
+    stop: Arc<AtomicBool>,
+    slots: Arc<AtomicU32>,
+    /// 当前写通道。改槽位要主动告诉主控一声（`SlotsChanged`）——
+    /// 主控是按它自己记的槽位派活的，不说的话改小并发后它照旧往这台压块。
+    link: Arc<Link>,
+    join: Option<thread::JoinHandle<()>>,
+}
+
+impl LocalWorker {
+    /// 起一条后台 worker 连接。立刻返回，连接与重连都在后台线程里跑。
+    ///
+    /// `target` 传主控地址；传 `auto` 就听广播自己找（操作端只知道要连谁，
+    /// 通常直接用 `--client` 那个地址）。`host` 是报到用的名字——操作端那边
+    /// 提交任务记的 owner 也是它，两边不一致的话设备面板和任务卡片会像两台机器。
+    pub fn spawn(target: &str, slots: u32, token: &str, host: &str) -> LocalWorker {
+        let stop = Arc::new(AtomicBool::new(false));
+        let slots = Arc::new(AtomicU32::new(slots.clamp(1, 16)));
+        let link: Arc<Link> = Arc::new(Link::default());
+        let target = target.to_string();
+        let token = token.to_string();
+        let host = host.to_string();
+        let (s, sl, lk) = (stop.clone(), slots.clone(), link.clone());
+        let join = thread::spawn(move || {
+            run_worker(&target, sl, &token, &s, &host, lk);
+        });
+        LocalWorker {
+            stop,
+            slots,
+            link,
+            join: Some(join),
+        }
+    }
+
+    /// 顶栏并发变了：改槽位并上报，不重连（重连会丢掉在跑的块的接管信息）。
+    pub fn set_slots(&self, n: u32) {
+        let n = n.clamp(1, 16);
+        if self.slots.swap(n, Ordering::SeqCst) == n {
+            return;
+        }
+        self.link.send(&Msg::SlotsChanged { seq: 0, slots: n });
+    }
+
+    /// 关掉。锁在等心跳/读 socket 上的线程最多 1 秒后自己退。
+    ///
+    /// 故意不 `join`：这里是 UI 线程，卡一秒等于界面假死。线程本来就只做
+    /// 「读一行 → 检查停止位」，自己会收工。
+    pub fn stop(mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        self.join.take();
+    }
+}
+
+/// worker 为什么停下。只用来决定「要不要继续重连」。
+enum WorkerExit {
+    /// 用户关了本机算力（或进程在退出）
+    Stopped,
+    /// 口令/协议不对：重连一万次也没用
+    Denied(String, i32),
+}
+
+/// worker 主循环：拨号 → 干活 → 断线重连，直到 `stop` 置位。
 ///
 /// `target` 为 `auto` / 空 / `discover` 时先广播找主控；找到后一直用它，
 /// 连不上再重新找（主控换了 IP 也能自己回来）。
-pub fn run_worker_role(target: &str, slots: u32, token: &str) -> ! {
-    ensure_console();
-    let link: Arc<Link> = Arc::new(Link::default());
+fn run_worker(
+    target: &str,
+    slots: Arc<AtomicU32>,
+    token: &str,
+    stop: &Arc<AtomicBool>,
+    host: &str,
+    link: Arc<Link>,
+) -> WorkerExit {
     let running: Running = Arc::new(Mutex::new(HashMap::new()));
     let auto = target.is_empty() || target == "auto" || target == "discover";
     let mut addr = if auto { String::new() } else { target.to_string() };
     wlog(&format!(
-        "[HRQ worker] 槽位 {slots}，主控 {}，口令 {}",
+        "[HRQ worker] 槽位 {}，主控 {}，口令 {}",
+        slots.load(Ordering::SeqCst),
         if auto { "自动发现".to_string() } else { addr.clone() },
         if token.is_empty() { "（无）" } else { "已设置" }
     ));
 
     let mut backoff = 1u64;
-    loop {
+    while !stop.load(Ordering::SeqCst) {
         if addr.is_empty() {
             wlog("[HRQ worker] 正在局域网里找主控…");
-            match discover_master(Duration::from_secs(10)) {
+            match discover_master(Duration::from_secs(10), stop) {
                 Some((a, master)) => {
                     wlog(&format!("[HRQ worker] 找到主控 {master}（{a}）"));
                     addr = a;
                 }
                 None => {
+                    if stop.load(Ordering::SeqCst) {
+                        break;
+                    }
                     wlog(
                         "[HRQ worker] 没找到主控。确认主控已开启多机；或改用 --connect <ip:端口>",
                     );
-                    thread::sleep(Duration::from_secs(3));
+                    sleep_unless_stopped(Duration::from_secs(3), stop);
                     continue;
                 }
             }
         }
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
         match TcpStream::connect(&addr) {
             Ok(stream) => {
                 backoff = 1;
-                if let Err(e) = serve_as_worker(stream, slots, token, &link, &running) {
-                    wlog(&format!("[HRQ worker] 连接结束：{e}"));
+                match serve_as_worker(stream, &slots, token, &link, &running, stop, host) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+                        // 口令/协议被拒：上层要的是「停下来并说清楚」，不是无限重试
+                        return WorkerExit::Denied(e.to_string(), denied_code(&e));
+                    }
+                    Err(e) => wlog(&format!("[HRQ worker] 连接结束：{e}")),
                 }
             }
             Err(e) => wlog(&format!("[HRQ worker] 连不上 {addr}：{e}")),
         }
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
         wlog(&format!("[HRQ worker] {backoff} 秒后重试"));
-        thread::sleep(Duration::from_secs(backoff));
+        sleep_unless_stopped(Duration::from_secs(backoff), stop);
         // 上限 5 秒：主控重启通常几秒就回来，退避到 15 秒会让「重启后接管」
         // 这段窗口白白错过（块都跑完了才连上）
         backoff = (backoff * 2).min(5);
     }
+    wlog("[HRQ worker] 已停止（本机不再参与渲染队列）");
+    WorkerExit::Stopped
+}
+
+/// 可被 `stop` 打断的 sleep。关开关时不希望界面等满 5 秒退避。
+fn sleep_unless_stopped(d: Duration, stop: &AtomicBool) {
+    let deadline = Instant::now() + d;
+    while Instant::now() < deadline {
+        if stop.load(Ordering::SeqCst) {
+            return;
+        }
+        thread::sleep(Duration::from_millis(100).min(deadline - Instant::now()));
+    }
+}
+
+/// `serve_as_worker` 用 `PermissionDenied` 表达「主控主动拒绝」，退出码靠消息内容区分。
+/// 协议不符原本退出码是 2、口令错是 3，脚本里可能有人在看，保持原值。
+fn denied_code(e: &std::io::Error) -> i32 {
+    if e.to_string().contains("协议") { 2 } else { 3 }
 }
 
 /// 等一个主控广播。返回 (地址, 主机名)。
-fn discover_master(wait: Duration) -> Option<(String, String)> {
+///
+/// `stop` 置位就提前返回 `None`——界面里关掉本机算力时不该卡在这 10 秒上。
+fn discover_master(wait: Duration, stop: &AtomicBool) -> Option<(String, String)> {
     let sock = match UdpSocket::bind(("0.0.0.0", DISCOVERY_PORT)) {
         Ok(s) => s,
         Err(e) => {
@@ -1684,6 +1827,9 @@ fn discover_master(wait: Duration) -> Option<(String, String)> {
     let deadline = Instant::now() + wait;
     let mut buf = [0u8; 2048];
     while Instant::now() < deadline {
+        if stop.load(Ordering::SeqCst) {
+            return None;
+        }
         let Ok((n, from)) = sock.recv_from(&mut buf) else {
             continue;
         };
@@ -1743,10 +1889,12 @@ fn wlog(msg: &str) {
 
 fn serve_as_worker(
     stream: TcpStream,
-    slots: u32,
+    slots: &Arc<AtomicU32>,
     token: &str,
     link: &Arc<Link>,
     running: &Running,
+    stop: &Arc<AtomicBool>,
+    host: &str,
 ) -> std::io::Result<()> {
     let read_half = stream.try_clone()?;
     let (out_tx, out_rx) = mpsc::channel::<String>();
@@ -1764,8 +1912,7 @@ fn serve_as_worker(
 
     let installs = houdini::detect_installs();
     let vers: Vec<String> = installs.iter().map(|i| i.version.clone()).collect();
-    // 主控可以随时调槽数，所以不能是函数参数那种一次性的值
-    let slots = Arc::new(AtomicU32::new(slots.max(1)));
+    // 槽位由调用方持有（界面上顶栏的「并发」就是它），主控也能随时用 Slots 改
 
     // 重连时把还在跑的块报上去，新主控才能接管这些帧
     let resume: Vec<ResumeChunk> = running
@@ -1783,7 +1930,7 @@ fn serve_as_worker(
         &Msg::Hello {
             seq: 0,
             ver: PROTO,
-            host: host_of_me(),
+            host: host.to_string(),
             slots: slots.load(Ordering::SeqCst),
             houdini: vers,
             token: token.to_string(),
@@ -1841,13 +1988,27 @@ fn serve_as_worker(
         );
     }
 
-    let reader = BufReader::new(read_half);
-    for line in reader.lines() {
-        let line = line?;
-        if line.trim().is_empty() {
+    // 读超时只服务一件事：让循环能定期检查停止位。空闲时 0.7 秒一轮不做任何事。
+    let _ = read_half.set_read_timeout(Some(Duration::from_millis(700)));
+    let mut reader = BufReader::new(read_half);
+    let mut buf = String::new();
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
+        buf.clear();
+        match reader.read_line(&mut buf) {
+            Ok(0) => break,
+            Ok(_) => {}
+            // 超时不是断线：回去看停止位，顺手处理下一条
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => continue,
+            Err(e) => return Err(e),
+        }
+        let line = buf.trim();
+        if line.is_empty() {
             continue;
         }
-        let Ok(msg) = serde_json::from_str::<Msg>(&line) else {
+        let Ok(msg) = serde_json::from_str::<Msg>(line) else {
             continue;
         };
         match msg {
@@ -1855,8 +2016,11 @@ fn serve_as_worker(
                 proto, resumed, ..
             } => {
                 if proto != PROTO {
-                    wlog(&format!("[HRQ worker] 主控协议 {proto}，本机 {PROTO}，退出"));
-                    std::process::exit(2);
+                    // 界面进程里不能 exit：只停这条连接，把原因带上去
+                    return Err(std::io::Error::new(
+                        ErrorKind::PermissionDenied,
+                        format!("主控协议 {proto}，本机 {PROTO}，两端 exe 要同版本"),
+                    ));
                 }
                 if resumed > 0 {
                     wlog(&format!("[HRQ worker] 已接入主控，接管 {resumed} 块"));
@@ -1866,9 +2030,8 @@ fn serve_as_worker(
             }
             Msg::Denied { why, .. } => {
                 // 版本/口令不对重连一万次也没用，直接停，别让用户以为在跑
-                wlog(&format!("[HRQ worker] 主控拒绝接入：{why}"));
                 thread::sleep(Duration::from_millis(300));
-                std::process::exit(3);
+                return Err(std::io::Error::new(ErrorKind::PermissionDenied, why));
             }
             Msg::Assign {
                 seq: _,

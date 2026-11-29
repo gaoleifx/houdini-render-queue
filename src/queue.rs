@@ -42,6 +42,11 @@ pub enum Cmd {
     WorkerPause(usize, bool),
     /// 切某个任务的分片策略：true = 顺序执行（整包派一台）
     SetJobSequential(String, bool),
+    /// 本机是否参与渲染（设备面板那个开关）。
+    ///
+    /// 关掉之后本机不占调度份额、也不起本地 hython，活全派给远端 worker；
+    /// 「提交任务」不受影响——那个能力跟这个开关无关。
+    SetLocalJoin(bool),
 
     // ── 来自操作端（多机客户端）的请求，由 Hub::serve_client 转发 ──
     /// 追加任务到队尾。ord 由引擎按现有顺序往后排，客户端不能插队。
@@ -266,6 +271,9 @@ fn run(rx: Receiver<Cmd>, evt: Sender<Event>, db: Db, cmd_tx: Sender<Cmd>) {
     let mut state = RunState::Idle;
     let mut concurrency: usize = 1;
     let mut max_retries: u32 = 2;
+    // 本机是否参与渲染。默认参与——不接多机时它就是唯一的算力，
+    // 关掉等于队列永远不动，所以只在设备面板里显式关。
+    let mut local_join = true;
     // 没挂 Hub 时整条多机路径不执行，单机行为与以前完全一致
     let mut hub: Option<Arc<Hub>> = None;
     let mut hub_rx: Option<Receiver<HubEvent>> = None;
@@ -456,6 +464,21 @@ fn run(rx: Receiver<Cmd>, evt: Sender<Event>, db: Db, cmd_tx: Sender<Cmd>) {
                 }
                 Cmd::SetConcurrency(n) => concurrency = n.max(1),
                 Cmd::SetRetries(n) => max_retries = n,
+                Cmd::SetLocalJoin(on) => {
+                    if local_join != on {
+                        local_join = on;
+                        // 已经在跑的本地块不打断：用户关的是「不再派新活」，
+                        // 半路砍掉 hython 等于白费已经渲好的帧。
+                        log(
+                            &evt,
+                            if on {
+                                "本机已加入渲染队列，开始接活".to_string()
+                            } else {
+                                "本机已退出渲染队列：之后只派给其他机器，正在跑的块会跑完".to_string()
+                            },
+                        );
+                    }
+                }
                 Cmd::AttachHub(h, hrx) => {
                     // 操作端的请求要变成这里面的指令，Hub 需要一个出口。
                     // 不这么做就只能让 Hub 自己持有 Engine，两边互相持有会成环。
@@ -1098,10 +1121,13 @@ fn run(rx: Receiver<Cmd>, evt: Sender<Event>, db: Db, cmd_tx: Sender<Cmd>) {
                     // 如果只看 idle(=1) 就会整包派出去，本地白白闲着。
                     // `max(1)` 再给本地预留一份：本机此刻可能正忙着别的任务，
                     // 但那个任务一结束就该能接上这里剩下的帧。
-                    let free_local = concurrency.saturating_sub(
-                        rt.iter().filter(|r| r.running).count(),
-                    );
-                    let shares = idle + free_local.max(1);
+                    // 本机退出渲染队列时份额是 0：一块都不给它留，全派远端。
+                    let free_local = if local_join {
+                        concurrency.saturating_sub(rt.iter().filter(|r| r.running).count())
+                    } else {
+                        0
+                    };
+                    let shares = idle + free_local.max(if local_join { 1 } else { 0 });
                     let Some(idx) = rt.iter().position(|r| {
                         !r.detached
                             && !r.remote_off
@@ -1179,7 +1205,8 @@ fn run(rx: Receiver<Cmd>, evt: Sender<Event>, db: Db, cmd_tx: Sender<Cmd>) {
             }
 
             // ② 本地槽位：跑还没派出去的帧
-            loop {
+            // 本机退出渲染队列时整段跳过：帧留在池子里等远端来取，本地不起 hython。
+            while local_join {
                 let active = rt.iter().filter(|r| r.running).count();
                 if active >= concurrency {
                     break;

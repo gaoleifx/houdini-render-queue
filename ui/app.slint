@@ -593,7 +593,15 @@ export component AppWindow inherits Window {
     in-out property <string> device-hint: "";
     /// 多机是否已开启（决定按钮文字）
     in-out property <bool> multi-on: false;
+    /// 本机是否加入渲染队列（贡献算力）。与「能不能提交任务」无关：提交恒可用。
+    in-out property <bool> join-pool: true;
+    /// 单机模式下本机是唯一算力，关掉队列就不动，所以此时开关置灰
+    in-out property <bool> join-pool-available: false;
+    /// 开关下面那行说明（已加入 N 槽 / 未加入 / 本机没有 Houdini …）
+    in-out property <string> join-pool-hint: "";
     callback toggle-devices();
+    /// 加入 / 退出本机渲染队列
+    callback toggle-join-pool();
     /// 开启 / 关闭多机（主控侧监听）
     callback toggle-multi();
     /// 调某台 worker 的并发槽：参数是 (worker id, 目标槽数)
@@ -1406,6 +1414,31 @@ export component AppWindow inherits Window {
                         color: Theme.text-3;
                     }
 
+                    Rule { }
+                    // 本机是否参与渲染：提交权与它无关，它只管「本机出不出算力」
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Text {
+                            text: "本机加入渲染队列";
+                            font-size: Fonts.size(10.5px);
+                            color: Theme.text-2;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                        }
+                        Chip {
+                            label: root.join-pool ? "已加入" : "未加入";
+                            w: 64px;
+                            active: root.join-pool;
+                            disabled: !root.join-pool-available;
+                            clicked => { root.toggle-join-pool(); }
+                        }
+                    }
+                    Text {
+                        text: root.join-pool-hint;
+                        font-size: Fonts.size(10px);
+                        color: Theme.text-3;
+                        wrap: word-wrap;
+                    }
                     Rule { }
                     // 多机开关：不用记 --listen 参数，点一下就能让别的机器接入
                     HorizontalLayout {
