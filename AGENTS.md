@@ -106,6 +106,10 @@ dist/            可分发产物（exe + python/），改完要手动同步
   （`apply_queue_follow`），落点跨格时才 `rebuild_queue()` 重算分组标题归属。
 - **被拖那一行的 y 必须冻住**（连续偏移时跳过它）：它的 `TouchArea` 靠 `mouse-y` 报位移，
   行一移动就等于自己喂自己，抖成筛子。它整行 `veiled`（内容全隐、只留空壳接事件）。
+- **按下不立刻起拖，位移过 4px 才算**（2026.3.15 起，两块列表都是）：`down` 只登记
+  `armed` + `grab-y`，`move` 里位移超阈值才发 `card-down` 通知 Rust。少了这一层，
+  单击也会把卡片抬起来闪一下。起拖后 `grab-moved` 兼作「本次手势是拖动」，
+  松开时 Slint 补的那个 `click` 靠它拦掉，不会顺手把这张卡选中。
 - **幽灵层是列表末尾的第二份 `QueueCard`**：Slint 没有 z-index，画在最上面只能靠后声明；
   它跟着 `drag-home-y + drag-dy + auto-scroll` 走。少这一份，往下拖时卡片会被下面的行盖住。
 - 空位描边贴在被拖卡下面一起走（绑定同一个 y），不再按整数 `drag-gap-y` 跳；

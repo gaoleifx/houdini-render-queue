@@ -760,6 +760,9 @@ component ShotCard inherits Rectangle {
     // 按下点相对卡片顶边的 y。和当前鼠标位置一减，就是「累计拖了多远」，
     // 与卡片在列表里的位置无关，交换后也不会跳变
     property <length> grab-y: 0px;
+    // 已按下、还没越过起拖阈值。单击只是选中，卡片不该抬起来闪一下，
+    // 所以按下只登记，等位移真的过了 4px 才通知 Rust 开始拖
+    property <bool> armed: false;
     // 真的拖动过：松开时鼠标若还压在卡片上会补一个 click，
     // 别把它当成「选中了这一张」
     property <bool> grab-moved: false;
@@ -802,20 +805,28 @@ component ShotCard inherits Rectangle {
                 if (ev.kind == PointerEventKind.down) {
                     root.grab-y = row-ta.mouse-y;
                     root.grab-moved = false;
-                    // 位移的参照点留在卡片自己这里（grab-y），Rust 只收「累计拖了多远」。
-                    // 传绝对 mouse-y 的话，每次让位都会换参照物，落点越拖越偏
-                    root.card-down(root.i, 0px);
+                    // 按下只登记，不通知 Rust：拖动要等位移越过阈值才真的开始，
+                    // 否则单击也会把卡片抬起来闪一下（队列那张卡同款处理）
+                    root.armed = true;
                 } else if (ev.kind == PointerEventKind.move) {
                     // 没按下时的 move 是纯悬停，不能算拖动
                     if (row-ta.pressed) {
-                        if (row-ta.mouse-y - root.grab-y > 4px
-                            || root.grab-y - row-ta.mouse-y > 4px) {
+                        if (root.armed
+                            && (row-ta.mouse-y - root.grab-y > 4px
+                                || root.grab-y - row-ta.mouse-y > 4px)) {
+                            root.armed = false;
                             root.grab-moved = true;
+                            // 位移的参照点留在卡片自己这里（grab-y），Rust 只收「累计拖了多远」。
+                            // 传绝对 mouse-y 的话，每次让位都会换参照物，落点越拖越偏
+                            root.card-down(root.i, 0px);
                         }
-                        root.card-move(root.i, row-ta.mouse-y - root.grab-y);
+                        if (root.grab-moved) {
+                            root.card-move(root.i, row-ta.mouse-y - root.grab-y);
+                        }
                     }
                 } else if (ev.kind == PointerEventKind.up
                            || ev.kind == PointerEventKind.cancel) {
+                    root.armed = false;
                     root.card-up();
                 }
             }
