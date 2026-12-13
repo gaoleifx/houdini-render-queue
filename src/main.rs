@@ -124,28 +124,32 @@ struct LinkState {
 
 /// 工程卡片的拖动排序进行态。
 ///
-/// 和执行区同一套：拖动期间**列表顺序冻结**，只有 `target` 在变——被按住的那张卡
-/// 由界面末尾的幽灵层跟着指针走，别的行靠「预览几何」让位。真正的搬动只发生一次：
-/// 松手时。
+/// 和执行区同一套：拖动期间**列表顺序冻结**，被按住的那张由界面末尾的幽灵层
+/// 跟着指针走，其余行按累计位移连续让位。真正的搬动只发生一次：松手时。
 ///
 /// `from` 是按下时那张卡的行（整个拖动过程不变，作为位移原点，也是幽灵层的数据来源）；
-/// `target` 是松手后的落位；`total` 是按下时的工程数（条数一变就说明卡片组件会被
-/// 重建，那只手再也收不到 up，得主动收尾）。
+/// `target` 只决定松手落点（跨过半程才变）；`delta` 是每帧的累计位移，用来算连续偏移，
+/// 也让拖动中其他原因触发的重建能复原当前画面；`total` 是按下时的工程数
+/// （条数一变就说明卡片组件会被重建，那只手再也收不到 up，得主动收尾）。
 struct ProjDrag {
     from: usize,
     target: usize,
     total: usize,
+    /// 指针相对按下点的累计位移（像素）。拖动中每帧更新，让位几何按它连续算；
+    /// 中途有别的重建（解析状态刷新）时也要靠它复原当前让位，不能只活在界面属性里
+    delta: f32,
 }
 
 /// 执行区卡片拖动排序的进行态。
 ///
-/// 拖动期间**列表顺序冻结**，只有 `target` 在变：被按住的那张卡由界面自己跟着
-/// 鼠标走（纯 Slint 内层的 y），这里只负责「松手该落到第几行」和一条落点提示。
-/// 这么设计是因为 Slint 没有 translate、布局位置也没法补间——实时换位只能硬跳，
+/// 拖动期间**列表顺序冻结**：被按住的那张由界面末尾的幽灵层跟着鼠标走，
+/// 其余行按 `delta` 连续让位，`target` 只负责「松手该落到第几行」。
+/// 这么设计是因为 Slint 没有 translate、布局位置也没法补间——实时换数据只能硬跳，
 /// 而且拖动中一旦换位，被按住那个组件里装的会变成邻居的数据，显示的内容对不上。
 ///
 /// `id` 是身份（列表不换位时下标也稳，但操作端要靠 id 发指令）；
-/// `from` 是按下时的行，整个拖动过程不变，作为位移原点；`target` 是松手后的落位。
+/// `from` 是按下时的行，整个拖动过程不变，作为位移原点；`target` 是松手后的落位；
+/// `delta` 是带上自动滚动量的累计位移，连续让位每帧都按它算。
 struct TaskDrag {
     id: String,
     from: usize,
@@ -153,6 +157,9 @@ struct TaskDrag {
     /// 按下时的队列条数。拖动中条数一变就说明卡片组件会被重建（那只手再也收不到
     /// up 事件），得主动把拖动收尾——见 Event::Queue 里那段
     total: usize,
+    /// 指针累计位移（像素，已含边缘自动滚动的量）。让位按它连续算，
+    /// 队列进度回推触发 rebuild_queue 时也要据此还原，不然会弹回未让位的样子
+    delta: f32,
 }
 
 struct App {
@@ -396,35 +403,35 @@ fn shot_of(p: &Project, y: f32, h: f32) -> Shot {
 fn rebuild_shots(ui: &AppWindow, app: &mut App) {
     let n = app.projects.len();
     let model = &app.shot_rows;
-    // 拖动中：几何按「已经挪到 target」算，行数据仍按原下标写——别的行于是自己滑开，
-    // 空位正好落在落点上。进度/解析状态顺手重建一次也不会把让位弹回去。
-    // 被拖那一行整行跳过：它的 y 必须冻住，否则里面 TouchArea 的 mouse-y 会跟着
-    // 自己一起跑（等于自己喂自己），拖动会抖成筛子
     let drag = app
         .proj_drag
         .as_ref()
         .filter(|d| model.row_count() == n && d.total == n && d.from < n && d.target < n);
-    let mut order: Vec<usize> = (0..n).collect();
-    if let Some(d) = drag {
-        move_item_to(&mut order, d.from, d.target);
-    }
     let row_h = shot_row_h(font_scale(ui));
-    let (ys, total) = shot_geom(n, row_h);
-    // 空位 = 被拖那行在预览顺序里的 y，也就是它最终要落的地方
-    let mut gap = 0.0f32;
+    let (base, total) = shot_geom(n, row_h);
+    // 拖动中不做「预览重排」：数据行始终留在原位，让位完全由 y 的连续偏移表达。
+    // 这样每移动一像素，下面的卡就同步收一像素，不会等到跨过落点阈值才跳一格。
+    // 被拖那一行不参与偏移：它的 y 必须冻住，否则 TouchArea 的 mouse-y 会自己喂自己。
+    let (ys, gap) = match drag {
+        Some(d) => {
+            let step = row_h + SHOT_GAP;
+            let ys = drag_follow_ys(&base, d.from, d.delta, step, 0, n.saturating_sub(1));
+            (ys, base.get(d.target).copied().unwrap_or(0.0))
+        }
+        None => (base.clone(), 0.0),
+    };
     if model.row_count() == n {
-        for p in 0..n {
-            if drag.map(|d| d.from) == Some(order[p]) {
-                gap = ys[p];
+        for i in 0..n {
+            if drag.is_some_and(|d| d.from == i) {
                 continue;
             }
-            model.set_row_data(order[p], shot_of(&app.projects[order[p]], ys[p], row_h));
+            model.set_row_data(i, shot_of(&app.projects[i], ys[i], row_h));
         }
     } else {
         // 行数变了才换模型的内容：条数不变时只改行（set_row_data），
         // 换成新模型会让所有卡片组件重建，正被按住那一张当场没了、后续事件全丢
         let rows: Vec<Shot> = (0..n)
-            .map(|p| shot_of(&app.projects[order[p]], ys[p], row_h))
+            .map(|i| shot_of(&app.projects[i], ys[i], row_h))
             .collect();
         model.set_vec(rows);
         // 行数变化时才（重新）把模型交给界面。这条路径只在「首次填充 / 增删工程」时走到，
@@ -443,6 +450,31 @@ fn rebuild_shots(ui: &AppWindow, app: &mut App) {
         ui.set_drag_shot(-1);
         ui.set_shot_drag_dy(0.0);
         ui.set_shot_gap_y(0.0);
+    }
+}
+
+/// 拖动中每帧只改 y：行内容和分组归属都没变，没必要重建整行数据。
+/// 这是「1:1 跟手」的开销控制点——鼠标事件频率高，整表拼字符串会明显拖慢。
+fn apply_shot_follow(ui: &AppWindow, app: &App) {
+    let Some(d) = app.proj_drag.as_ref() else { return };
+    let n = app.projects.len();
+    let model = &app.shot_rows;
+    if model.row_count() != n || d.from >= n {
+        return;
+    }
+    let row_h = shot_row_h(font_scale(ui));
+    let (base, _) = shot_geom(n, row_h);
+    let ys = drag_follow_ys(&base, d.from, d.delta, row_h + SHOT_GAP, 0, n - 1);
+    ui.set_shot_gap_y(base.get(d.target).copied().unwrap_or(0.0));
+    for i in 0..n {
+        if i == d.from {
+            continue;
+        }
+        let Some(mut row) = model.row_data(i) else { continue };
+        if (row.y - ys[i]).abs() > 0.01 {
+            row.y = ys[i];
+            model.set_row_data(i, row);
+        }
     }
 }
 
@@ -687,7 +719,7 @@ fn rebuild_nodes(ui: &AppWindow, app: &mut App) {
             project.nodes.len() - caches
         )
     };
-    ui.set_status_hip(project.hip.display().to_string().into());
+    ui.set_status_hip(display_path(&project.hip).into());
     ui.set_status_meta(meta.into());
     let hint: String = if project.loading {
         "正在用 hython 解析工程，请稍候…".into()
@@ -756,6 +788,14 @@ fn qtask_of(v: &JobView, me: Option<&str>, group: (bool, String, usize), y: f32,
 /// 任务 id 是 `工程key::节点路径@主机名`，取回工程 key（也就是 hip 的完整路径）。
 fn project_key_of(job_id: &str) -> &str {
     job_id.split("::").next().unwrap_or(job_id)
+}
+
+/// 状态栏显示的路径：Windows 的反斜杠统一成正斜杠。
+///
+/// 只影响显示，不碰磁盘上的真实路径（`project.hip` 仍是 `PathBuf` 原样）。
+/// 正斜杠在窄状态栏里更省横向空间，读起来也不会有「一堆斜杠斜向不同」的噪点。
+fn display_path(p: &std::path::Path) -> String {
+    p.display().to_string().replace('\\', "/")
 }
 
 /// hip 身份色槽数，与 ui/app.slint 里 `Hip.tone()` 的分支数必须一致。
@@ -860,52 +900,142 @@ fn queue_geom(firsts: &[bool], row_h: f32, grouped: bool) -> (Vec<f32>, f32) {
     (ys, total)
 }
 
+/// 拖动过程中的「连续让位」位移：第 `i` 行相对原位该移动多少像素。
+///
+/// 以按下那一行 `from` 为原点，`delta` 是累计纵向位移（向下为正）。按行依次跟随：
+/// 紧邻的那张从 0 开始、1:1 地往上收，收满一格后下一张才接着动。换成公式就是
+/// 「已经走完的格数 + 当前格内的进度」，最多只移动一格。
+///
+/// 这样拖动卡下移 10px，下面的卡就同步上移 10px，而不是等跨过落位阈值才跳一格。
+fn drag_follow_offset(i: usize, from: usize, delta: f32, step: f32) -> f32 {
+    if i == from || !delta.is_finite() || !step.is_finite() || step < 4.0 {
+        return 0.0;
+    }
+    if delta > 0.0 {
+        // 往下拖：下面的行往上收（负 y）
+        if i <= from {
+            return 0.0;
+        }
+        let passed = delta / step - (i - from) as f32 + 1.0;
+        -step * passed.clamp(0.0, 1.0)
+    } else if delta < 0.0 {
+        // 往上拖：上面的行往下让（正 y）
+        if i >= from {
+            return 0.0;
+        }
+        let passed = -delta / step - (from - i) as f32 + 1.0;
+        step * passed.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// 把连续位移加到一组基础 y 上。`lo..=hi` 是允许移动的范围：
+/// 队列分组时只在本组内让位，跨组的那几行保持不动。
+fn drag_follow_ys(
+    base: &[f32],
+    from: usize,
+    delta: f32,
+    step: f32,
+    lo: usize,
+    hi: usize,
+) -> Vec<f32> {
+    let mut ys = base.to_vec();
+    if ys.is_empty() {
+        return ys;
+    }
+    let hi = hi.min(ys.len() - 1);
+    for (i, y) in ys.iter_mut().enumerate().take(hi + 1).skip(lo) {
+        *y += drag_follow_offset(i, from, delta, step);
+    }
+    ys
+}
+
+/// 队列分组开启时，拖动只允许影响按下那张所在的那一段连续组。
+fn queue_follow_bounds(app: &App, from: usize) -> (usize, usize) {
+    let n = app.views.len();
+    if n == 0 || from >= n {
+        return (0, 0);
+    }
+    if !app.queue_grouped {
+        return (0, n - 1);
+    }
+    let keys: Vec<&str> = app.views.iter().map(|v| project_key_of(&v.id)).collect();
+    let gids = group_ids(&keys);
+    let g = gids[from];
+    let lo = gids.iter().position(|x| *x == g).unwrap_or(0);
+    let hi = gids
+        .iter()
+        .rposition(|x| *x == g)
+        .unwrap_or(n - 1);
+    (lo, hi)
+}
+
 fn rebuild_queue(ui: &AppWindow, app: &App) {
     let me = app.back.client().map(|c| c.me().to_string());
     let me = me.as_deref();
     let n = app.views.len();
     let model = ui.get_queue();
-    // 拖动中：几何按「已经挪到 target」算，行数据仍按原下标写——这样进度回报顺手
-    // 把队列刷一遍，也不会把让位弹回去。被拖的那一行整行跳过：它的 y 必须冻住，
-    // 否则里面那个 TouchArea 的 mouse-y 会跟着自己一起跑（等于自己喂自己）
+    // 拖动中不做「预览重排」：数据行留在原位，用 y 的连续偏移让位。
+    // 被拖的那一行整行跳过：它的 y 必须冻住，否则里面那个 TouchArea 的 mouse-y
+    // 会跟着自己一起跑（等于自己喂自己），拖动会抖成筛子
     let drag = app
         .task_drag
         .as_ref()
         .filter(|d| model.row_count() == n && d.total == n && d.from < n && d.target < n);
-    let mut order: Vec<usize> = (0..n).collect();
+    // 分组归属仍按「松手后会插到 target」算：标题该挂在哪张卡头上，跟预览顺序走。
+    // 但卡片数据本身不搬家，否则连续让位期间行内容会来回换人。
+    let mut preview_order: Vec<usize> = (0..n).collect();
     if let Some(d) = drag {
-        move_item_to(&mut order, d.from, d.target);
+        move_item_to(&mut preview_order, d.from, d.target);
     }
-    // 分组信息按「当前队列顺序」现算：views 已经按工程顺序排好（见 reorder_jobs_by_project），
-    // 所以相邻同 key 就是同一组。分组标题行只在「分组」开关打开时渲染，这里恒算好备用。
-    let keys: Vec<&str> = order
+    let keys: Vec<&str> = preview_order
         .iter()
         .map(|&oi| project_key_of(&app.views[oi].id))
         .collect();
     let flags = group_split(&keys);
-    let firsts: Vec<bool> = flags.iter().map(|f| f.0).collect();
+    // 第 i 个任务在预览顺序里的位置：取它的分组标题属性
+    let mut pos_of = vec![0usize; n];
+    for (p, &oi) in preview_order.iter().enumerate() {
+        pos_of[oi] = p;
+    }
     let row_h = queue_row_h(font_scale(ui));
-    let (ys, total) = queue_geom(&firsts, row_h, app.queue_grouped);
-    let make = |p: usize| {
-        let v = &app.views[order[p]];
+    // y 的基础几何按「原始顺序」算，再叠加连续偏移。不能拿预览顺序的几何，
+    // 否则 target 一变就会整段瞬移，连续跟手就白做了
+    let orig_keys: Vec<&str> = app
+        .views
+        .iter()
+        .map(|v| project_key_of(&v.id))
+        .collect();
+    let orig_flags = group_split(&orig_keys);
+    let orig_firsts: Vec<bool> = orig_flags.iter().map(|f| f.0).collect();
+    let (base, total) = queue_geom(&orig_firsts, row_h, app.queue_grouped);
+    let (ys, gap) = match drag {
+        Some(d) => {
+            let (lo, hi) = queue_follow_bounds(app, d.from);
+            let ys = drag_follow_ys(&base, d.from, d.delta, row_h + ROW_GAP, lo, hi);
+            (ys, base.get(d.target).copied().unwrap_or(0.0))
+        }
+        None => (base.clone(), 0.0),
+    };
+    let make = |i: usize| {
+        let v = &app.views[i];
+        let p = pos_of[i];
         let (first, count) = flags[p];
         qtask_of(
             v,
             me,
             (first, hip_label_of(&v.id, &v.shot), count),
-            ys[p],
+            ys[i],
             row_h,
         )
     };
-    // 空位 = 被拖那行在预览顺序里的 y，也就是它最终要落的地方
-    let mut gap = 0.0f32;
     if model.row_count() == n {
-        for p in 0..n {
-            if drag.map(|d| d.from) == Some(order[p]) {
-                gap = ys[p];
+        for i in 0..n {
+            if drag.is_some_and(|d| d.from == i) {
                 continue;
             }
-            model.set_row_data(order[p], make(p));
+            model.set_row_data(i, make(i));
         }
     } else {
         let rows: Vec<QTask> = (0..n).map(make).collect();
@@ -961,6 +1091,40 @@ fn rebuild_queue(ui: &AppWindow, app: &App) {
     ui.set_status_text(st.into());
     // 顶栏状态灯跟着走：灰=空闲，蓝=运行，琥珀=待执行，红=有失败
     ui.set_status_tone(tone);
+}
+
+/// 拖动中每帧只改 y。行内容、分组归属都没变，整表拼字符串在这里是纯浪费，
+/// 鼠标事件一密集就会拖慢跟手感。
+fn apply_queue_follow(ui: &AppWindow, app: &App) {
+    let Some(d) = app.task_drag.as_ref() else { return };
+    let n = app.views.len();
+    let model = ui.get_queue();
+    if model.row_count() != n || d.from >= n {
+        return;
+    }
+    let row_h = queue_row_h(font_scale(ui));
+    let orig_keys: Vec<&str> = app
+        .views
+        .iter()
+        .map(|v| project_key_of(&v.id))
+        .collect();
+    let orig_flags = group_split(&orig_keys);
+    let orig_firsts: Vec<bool> = orig_flags.iter().map(|f| f.0).collect();
+    let (base, _) = queue_geom(&orig_firsts, row_h, app.queue_grouped);
+    let (lo, hi) = queue_follow_bounds(app, d.from);
+    let ys = drag_follow_ys(&base, d.from, d.delta, row_h + ROW_GAP, lo, hi);
+    ui.set_drag_gap_y(base.get(d.target).copied().unwrap_or(0.0));
+    // 只有这一段的 y 会变；拖动中每帧遍历全队列再 clone 行数据会明显拖慢长队列
+    for i in lo..=hi {
+        if i == d.from || i >= n {
+            continue;
+        }
+        let Some(mut row) = model.row_data(i) else { continue };
+        if (row.y - ys[i]).abs() > 0.01 {
+            row.y = ys[i];
+            model.set_row_data(i, row);
+        }
+    }
 }
 
 fn signature(views: &[JobView]) -> String {
@@ -1287,6 +1451,7 @@ fn begin_project_drag(ui: &AppWindow, app: &mut App, idx: usize) {
         from: idx,
         target: idx,
         total: n,
+        delta: 0.0,
     });
     if let Some(row) = app.shot_rows.row_data(idx) {
         ui.set_shot_drag_home_y(row.y);
@@ -1300,30 +1465,29 @@ fn begin_project_drag(ui: &AppWindow, app: &mut App, idx: usize) {
 ///
 /// 位移的参照物始终是「按下时那个卡片组件」——它的 y 在拖动期间被冻住，所以每次都能
 /// 从原点重新算落位，不需要累加、也不会越拖越偏。
-/// 这里**不搬顺序**：只记「松手会落到第几行」，让 `rebuild_shots` 按预览几何把别的行滑开。
+/// 这里**不搬顺序**：`target` 只决定松手落点，别的行由 `apply_shot_follow` 按累计
+/// 位移连续让位——拖动卡下移多少，下面的卡就同步上移多少。
 fn project_drag_move(ui: &AppWindow, app: &mut App, idx: usize, delta: f32, step: f32) {
-    let Some(d) = app.proj_drag.as_ref() else { return };
+    let Some(from) = app.proj_drag.as_ref().map(|d| d.from) else { return };
     // 拖动中所有卡片都在报位移（各自坐标系里算出来的），只认被按下的那一张。
-    // 用组件下标比，不能用 key：行数据会因预览/解析状态刷新而换人
-    if idx != d.from {
+    // 用组件下标比，不能用 key：行数据会因解析状态刷新而换人
+    if idx != from {
         return;
     }
     if !delta.is_finite() || !step.is_finite() || step < 4.0 {
         return;
     }
-    // 幽灵层每帧都要跟手，所以这个值放在「落位没变就返回」之前
+    // 幽灵层每帧都要跟手，所以这个值放在任何返回之前
     ui.set_shot_drag_dy(delta);
-    // 跨过半行就落位：四舍五入，和鼠标的位移感一致
     let want = (delta / step).round() as i32;
-    let target = drag_target(d.from, want, app.projects.len());
-    if target == d.target {
-        return;
-    }
+    let target = drag_target(from, want, app.projects.len());
     if let Some(d) = app.proj_drag.as_mut() {
+        d.delta = delta;
         d.target = target;
     }
-    // 顺序此刻不动，只重算几何：别的行滑开、空位落到 target
-    rebuild_shots(ui, app);
+    // 每帧都算连续偏移，而不是等 target 变化才重排。
+    // 半行时紧邻的卡已经上移半行，松手若没越过落位阈值再滑回去
+    apply_shot_follow(ui, app);
 }
 
 /// 拖动结束：真的挪过位置才搬工程、落库、重排队列、写日志。
@@ -1409,6 +1573,7 @@ fn begin_task_drag(ui: &AppWindow, app: &mut App, id: &str) {
         from: i,
         target: i,
         total: app.views.len(),
+        delta: 0.0,
     });
     // 幽灵层要照着一张卡画，但拖动期间它已经隐进「空壳」里了，所以先复制一份数据
     if let Some(row) = ui.get_queue().row_data(i) {
@@ -1440,6 +1605,9 @@ fn task_drag_move(ui: &AppWindow, app: &mut App, idx: usize, delta: f32, step: f
     else {
         return;
     };
+    if !delta.is_finite() || !step.is_finite() || step < 4.0 {
+        return;
+    }
     let len = app.views.len();
     let mut target = drag_slot(delta, step, from, cur, len);
     // 分组开启时不许跨组：跨组会把任务插到别的工程那段中间，分组标题行就乱了
@@ -1447,17 +1615,19 @@ fn task_drag_move(ui: &AppWindow, app: &mut App, idx: usize, delta: f32, step: f
         let keys: Vec<&str> = app.views.iter().map(|v| project_key_of(&v.id)).collect();
         target = clamp_to_group(&group_ids(&keys), from, target);
     }
-    if target == cur {
-        return;
-    }
+    // 累计位移每帧都要存：队列进度回推会顺手调 rebuild_queue，靠它复原当前让位
     if let Some(d) = app.task_drag.as_mut() {
+        d.delta = delta;
         d.target = target;
     }
-    // 只改落点，顺序 / 数据库 / 引擎一个都不碰
-    ui.set_drag_target(target as i32);
-    // 几何跟着目标走：别的行按「已经插到 target」重排一遍。写的是行数据不是换 model，
-    // 卡片组件不重建，界面里的 animate y 自己滑过去——这就是「让位」
-    rebuild_queue(ui, app);
+    if target == cur {
+        // 落点没变，但手已经动了：只改 y，别的行 1:1 跟手让位
+        apply_queue_follow(ui, app);
+    } else {
+        // 落点跨格：分组标题的归属要重算。顺序 / 数据库 / 引擎此刻一个都不碰
+        ui.set_drag_target(target as i32);
+        rebuild_queue(ui, app);
+    }
 }
 
 fn end_task_drag(ui: &AppWindow, app: &mut App) {
@@ -4217,6 +4387,43 @@ mod project_order_tests {
     /// 一张卡 58px 高，五条：拖动落位按格算
     const STEP: f32 = 58.0;
 
+    fn approx(a: f32, b: f32) -> bool {
+        (a - b).abs() < 0.01
+    }
+
+    #[test]
+    fn follow_offset_moves_the_next_row_one_to_one() {
+        // 往下拖半行：紧邻的下方卡上移半行，再下面那张还不动
+        assert!(approx(drag_follow_offset(2, 1, STEP * 0.5, STEP), -STEP * 0.5));
+        assert_eq!(drag_follow_offset(3, 1, STEP * 0.5, STEP), 0.0);
+        // 拖满一格：它正好补到原来的位置；下一张开始跟半格
+        assert!(approx(drag_follow_offset(2, 1, STEP, STEP), -STEP));
+        assert!(approx(drag_follow_offset(3, 1, STEP * 1.5, STEP), -STEP * 0.5));
+        // 源头自己永远不动
+        assert_eq!(drag_follow_offset(1, 1, STEP * 1.5, STEP), 0.0);
+    }
+
+    #[test]
+    fn follow_offset_is_symmetric_when_dragging_up() {
+        assert!(approx(drag_follow_offset(0, 1, -STEP * 0.5, STEP), STEP * 0.5));
+        assert_eq!(drag_follow_offset(2, 1, -STEP * 0.5, STEP), 0.0);
+        assert!(approx(drag_follow_offset(0, 1, -STEP, STEP), STEP));
+        assert!(approx(drag_follow_offset(1, 2, -STEP * 1.5, STEP), STEP));
+    }
+
+    #[test]
+    fn follow_offset_rejects_bad_measurements_and_respects_bounds() {
+        let base = vec![0.0, 58.0, 116.0, 174.0];
+        // 非法步长/位移时不让位，免得算出 NaN 把卡片扔出画布
+        assert_eq!(drag_follow_offset(2, 1, 20.0, 0.0), 0.0);
+        assert_eq!(drag_follow_offset(2, 1, f32::NAN, STEP), 0.0);
+        // lo..hi 之外的行必须保持不动（分组时只在本组内让位）
+        let ys = drag_follow_ys(&base, 1, STEP, STEP, 1, 2);
+        assert_eq!(ys[0], 0.0);
+        assert!(approx(ys[2], base[2] - STEP));
+        assert_eq!(ys[3], base[3]);
+    }
+
     #[test]
     fn drag_slot_keeps_the_slot_inside_the_dead_zone() {
         // 从第 2 行起拖，位移不到 0.62 格就不换位——这是防抖的核心：
@@ -4396,5 +4603,16 @@ mod hip_tag_tests {
         assert_eq!(hip_label_of(id, "hip"), "b30365.efx.sim_water.v012");
         // 取不到 key 时退回 shot，不能显示空标题
         assert_eq!(hip_label_of("::/out/mantra1@WS", "sh010"), "sh010");
+    }
+
+    /// 状态栏只换显示符号：反斜杠一律变成正斜杠，别把已有的正斜杠弄坏
+    #[test]
+    fn display_path_uses_forward_slashes() {
+        let win = std::path::Path::new(r"Y:\2026\ZhuiGuang\b30\task\a.hip");
+        assert_eq!(display_path(win), "Y:/2026/ZhuiGuang/b30/task/a.hip");
+        let uni = std::path::Path::new(r"\\server\share\shot\a.hip");
+        assert_eq!(display_path(uni), "//server/share/shot/a.hip");
+        let rel = std::path::Path::new("devtest/sh010/sh010_efx.hip");
+        assert_eq!(display_path(rel), "devtest/sh010/sh010_efx.hip");
     }
 }

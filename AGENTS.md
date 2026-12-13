@@ -100,13 +100,18 @@ dist/            可分发产物（exe + python/），改完要手动同步
 - **队列是绝对定位画布，不是布局流**：每行的 `y` 由 `queue_geom()` 算好写进 `QTask`
   （行高 `queue_row_h()` 跟字号倍率走、不低于 50px；分组标题的 23px 算在下一张卡头上）。
   界面不推位置，只 `animate y`——两处各算一套就会差几像素、卡片压住下一张。
-- **让位（让别的行滑开）靠「预览几何」**：`rebuild_queue()` 发现 `task_drag` 就把顺序当成
-  「已经插到 target」再算一遍几何，写回行数据。进度回报顺手重建也弹不回去。
-- **被拖那一行的 y 必须冻住**（预览时跳过它）：它的 `TouchArea` 靠 `mouse-y` 报位移，
+- **让位是连续跟手，不是跨阈值才跳**（2026.3.13 起）：`drag_follow_offset()` 把累计位移
+  `delta / step` 拆成「走完几格 + 当前格内进度」。紧邻被拖卡的那张从 0 开始、1:1 上收，
+  收满一格后下一张才接着动；往上拖完全对称。`task_drag_move` 每帧只改 y
+  （`apply_queue_follow`），落点跨格时才 `rebuild_queue()` 重算分组标题归属。
+- **被拖那一行的 y 必须冻住**（连续偏移时跳过它）：它的 `TouchArea` 靠 `mouse-y` 报位移，
   行一移动就等于自己喂自己，抖成筛子。它整行 `veiled`（内容全隐、只留空壳接事件）。
 - **幽灵层是列表末尾的第二份 `QueueCard`**：Slint 没有 z-index，画在最上面只能靠后声明；
   它跟着 `drag-home-y + drag-dy + auto-scroll` 走。少这一份，往下拖时卡片会被下面的行盖住。
-- 空位（落点）单独画一个描边矩形，`y = drag-gap-y`，也由 Rust 算。
+- 空位描边贴在被拖卡下面一起走（绑定同一个 y），不再按整数 `drag-gap-y` 跳；
+  `drag-gap-y` 只留给调试输出，界面不画它。
+- **拖动中 `animate y` 必须是 0ms**：y 已经每帧按指针下发，再有 120ms 补间就会追不上手；
+  松手清掉 `drag-slot` 之后才用 120ms 缓动归位。
 - **画布高度必须 `max(视口高, queue-total-h)`**（2026.3.11）：Slint 的 `ScrollView` 在内容
   比视口矮时会把内容**垂直居中**（不是贴顶），队列只有几行时卡片全浮在中间、顶上留一大块空。
   撑满之后内容永远 ≥ 视口，`y=0` 才是真的顶部，滚动范围也不会多出来。
@@ -253,10 +258,11 @@ worker 侧两个坑：
 - 主题走 `Theme` 全局（暗 / 亮两套 token），**不要在组件里硬编码颜色**。
 - 节点表用 `ListView`（只实例化可见行），不用 `ScrollView + VerticalLayout`（2985 行会卡死事件泵）。
 - Rust 与 Slint 共用同一份 `Rc<VecModel<OutNode>>`：改单个节点用 `set_row_data`（`refresh_row`），别整表重建。
-- **左栏工程卡与右栏队列是同一套拖法**（2026.3.12 起）：两块都是绝对定位画布 + 让位 + 幽灵层，
-  行高分别由 `shot_row_h()` / `queue_row_h()` 按字号倍率算，界面只管 `animate y`。
-  工程侧的拖动进行态是 `ProjDrag { from, target, total }`——拖动中**不搬顺序**，只改 `target`，
-  `rebuild_shots()` 按预览几何让别的行滑开，松手才 `move_project_to` 一次。
+- **左栏工程卡与右栏队列是同一套拖法**（2026.3.12 / 3.13）：两块都是绝对定位画布 + 连续让位
+  + 幽灵层，行高分别由 `shot_row_h()` / `queue_row_h()` 按字号倍率算。
+  拖动进行态是 `ProjDrag` / `TaskDrag { from, target, delta, total }`——**不搬顺序**：
+  `apply_shot_follow()` / `apply_queue_follow()` 每帧按 `delta` 改 y，`target` 只管松手落点。
+  松手才 `move_project_to` / `move_item_to` 一次，界面再用 120ms 补齐到最终槽位。
 - **换过模型就是灾难**：`ui.set_shots()` / `ui.set_queue()` 只在**行数变化**时调（`set_vec` 那条分支），
   条数不变时一律 `set_row_data`——换 model 会让所有卡片组件重建，被按住那张当场没了、后续事件全丢。
 - **字号倍率和行高是两件事**：`apply_fonts()` 才把倍率落到 `Fonts.scale`，而启动时 `rebuild_*` 跑在它之前，

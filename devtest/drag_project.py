@@ -68,7 +68,8 @@ def main():
         os.remove(out)
 
     proc = subprocess.Popen(
-        [EXE, "--snapshot", out, "--snapshot-delay", "15000"],
+        [EXE, "--snapshot", out, "--snapshot-delay",
+         os.environ.get("HRQ_SNAP_DELAY") or "15000"],
         env=dict(os.environ, APPDATA=APPDATA),
     )
     try:

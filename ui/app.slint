@@ -1336,8 +1336,12 @@ export component AppWindow inherits Window {
                                     width: parent.width;
                                     y: shot.y;
                                     h: shot.h;
-                                    // 让位就是这一句：别的行按新几何换 y，界面自己滑过去
-                                    animate y { duration: 150ms; easing: ease-out; }
+                                    // 拖动中 y 由 Rust 每帧按指针位移连续下发，必须关掉补间，
+                                    // 否则 120ms 的动画会追不上手、上移晚半拍；松手后才缓动归位
+                                    animate y {
+                                        duration: root.drag-shot >= 0 ? 0ms : 120ms;
+                                        easing: ease-out;
+                                    }
                                     s: shot;
                                     i: i;
                                     current: i == root.current-shot;
@@ -1358,9 +1362,9 @@ export component AppWindow inherits Window {
                                 // 空位：被拖那张最终会落到的位置，只留一圈描边
                                 if root.drag-shot >= 0 : Rectangle {
                                     x: 0;
-                                    y: root.shot-gap-y;
-                                    // 空位跟着落点滑，跨格时不跳
-                                    animate y { duration: 150ms; easing: ease-out; }
+                                    // 空位贴在被拖卡下面一起走：连续让位时如果空位还按整数落点跳，
+                                    // 会看起来像「卡片在动、洞留在原地」。Rust 侧仍记 target 供松手用
+                                    y: root.shot-drag-home-y + root.shot-drag-dy;
                                     width: parent.width;
                                     height: root.shot-row-h;
                                     border-radius: 6px;
@@ -1652,8 +1656,12 @@ export component AppWindow inherits Window {
                                         width: parent.width;
                                         y: r.y;
                                         h: r.h;
-                                        // 让位就是这一句：别的行按新几何换 y，界面自己滑过去
-                                        animate y { duration: 150ms; easing: ease-out; }
+                                        // 拖动中 y 由 Rust 每帧按指针位移连续下发，必须关掉补间；
+                                        // 松手后落位才用 120ms 缓动归位
+                                        animate y {
+                                            duration: root.drag-slot >= 0 ? 0ms : 120ms;
+                                            easing: ease-out;
+                                        }
                                         t: r;
                                         i: i;
                                         n: root.queue.length;
@@ -1706,9 +1714,8 @@ export component AppWindow inherits Window {
                                     // 被拖的那行自己已经隐掉了，这里补的就是「洞」的样子
                                     if root.drag-slot >= 0 : Rectangle {
                                         x: 0;
-                                        y: root.drag-gap-y;
-                                        // 空位跟着落点滑，跨格时不跳
-                                        animate y { duration: 150ms; easing: ease-out; }
+                                        // 空位贴在被拖卡下面一起走，连续让位时不留一个原地不动的洞
+                                        y: root.drag-home-y + root.drag-dy + root.auto-scroll;
                                         width: parent.width;
                                         height: root.queue-row-h;
                                         border-radius: 7px;
