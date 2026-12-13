@@ -124,6 +124,20 @@ impl NodeInfo {
     }
 }
 
+/// 节点表的规范顺序：缓存（0）在前、渲染（1）在后，同类按路径**自然序**
+/// （`cache_2` 排在 `cache_10` 前，不是字典序的 0,1,10,2）。
+///
+/// 解析结果和从库里读回来的旧工程都走这里：老库里的 nodes_json 是当年按字典序
+/// 排好存进去的，只在解析时排会让已有工程一直是乱序。
+pub fn sort_nodes(nodes: &mut [NodeInfo]) {
+    nodes.sort_by(|a, b| {
+        let ra = if a.cat() == Category::Cache { 0u8 } else { 1u8 };
+        let rb = if b.cat() == Category::Cache { 0u8 } else { 1u8 };
+        ra.cmp(&rb)
+            .then_with(|| crate::natsort::cmp(&a.path, &b.path))
+    });
+}
+
 #[derive(Clone, Debug, Deserialize, Default)]
 pub struct GlobalRange {
     #[serde(default)]

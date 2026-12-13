@@ -94,6 +94,32 @@ dist/            可分发产物（exe + python/），改完要手动同步
 
 - 取消是**协作式**：写一个 `*.cancel` 文件，Python 在每帧开头检查；20 秒还没退出才 `kill`。
 - 断点续渲：`frames` 表记已完成的帧，重跑时只发缺失帧。
+- **卡片拖动排序**（`task-drag-*`）：顺序由引擎持有，界面只发意图——
+  本地模式 `move_item_to(app.jobs)` + `sync_jobs`，操作端发 `Client::move_job(id, delta)`。
+  拖动中**不重排**：Rust 只记 `target`，松手才搬一次。
+- **队列是绝对定位画布，不是布局流**：每行的 `y` 由 `queue_geom()` 算好写进 `QTask`
+  （行高 `queue_row_h()` 跟字号倍率走、不低于 50px；分组标题的 23px 算在下一张卡头上）。
+  界面不推位置，只 `animate y`——两处各算一套就会差几像素、卡片压住下一张。
+- **让位（让别的行滑开）靠「预览几何」**：`rebuild_queue()` 发现 `task_drag` 就把顺序当成
+  「已经插到 target」再算一遍几何，写回行数据。进度回报顺手重建也弹不回去。
+- **被拖那一行的 y 必须冻住**（预览时跳过它）：它的 `TouchArea` 靠 `mouse-y` 报位移，
+  行一移动就等于自己喂自己，抖成筛子。它整行 `veiled`（内容全隐、只留空壳接事件）。
+- **幽灵层是列表末尾的第二份 `QueueCard`**：Slint 没有 z-index，画在最上面只能靠后声明；
+  它跟着 `drag-home-y + drag-dy + auto-scroll` 走。少这一份，往下拖时卡片会被下面的行盖住。
+- 空位（落点）单独画一个描边矩形，`y = drag-gap-y`，也由 Rust 算。
+- **画布高度必须 `max(视口高, queue-total-h)`**（2026.3.11）：Slint 的 `ScrollView` 在内容
+  比视口矮时会把内容**垂直居中**（不是贴顶），队列只有几行时卡片全浮在中间、顶上留一大块空。
+  撑满之后内容永远 ≥ 视口，`y=0` 才是真的顶部，滚动范围也不会多出来。
+- **拖动中的回调必须用「组件下标」认人**，不能用任务 id：行数据会因预览/进度刷新而换人。
+- 队列里跨组的顺序只有引擎知道：`Cmd::SetJobs` 会按新顺序重写 `jobs.ord` 落库，
+  所以拖完不需要另外存 meta。
+- `Event::Queue` 里有一段收尾：拖动中队列条数变了就把 `task_drag` 清掉。
+  卡片模型被整体重建时组件会销毁，那只手再也收不到 up，不清就一直停在「抬起」态。
+- 队列边缘自动滚动在界面侧（`drag-scroll-timer`），滚过的量记进 `auto-scroll` 并补进
+  `task-drag-move` 的位移——否则指针不动落点就永远不动。
+- 回归：`--debug-invoke drag-ghost:<from>:<to>:<小数>` 停在拖动中途截图，
+  `drag-drop:...` 走完松手验落位；`group-drag:...` 先开分组再拖。拖动参数走 UI 属性，
+  所以这两条不用真鼠标。
 - 启动超时 5 分钟（许可证被占 / 工程过大）。
 
 ### 4.3 持久化
@@ -227,6 +253,15 @@ worker 侧两个坑：
 - 主题走 `Theme` 全局（暗 / 亮两套 token），**不要在组件里硬编码颜色**。
 - 节点表用 `ListView`（只实例化可见行），不用 `ScrollView + VerticalLayout`（2985 行会卡死事件泵）。
 - Rust 与 Slint 共用同一份 `Rc<VecModel<OutNode>>`：改单个节点用 `set_row_data`（`refresh_row`），别整表重建。
+- **左栏工程卡与右栏队列是同一套拖法**（2026.3.12 起）：两块都是绝对定位画布 + 让位 + 幽灵层，
+  行高分别由 `shot_row_h()` / `queue_row_h()` 按字号倍率算，界面只管 `animate y`。
+  工程侧的拖动进行态是 `ProjDrag { from, target, total }`——拖动中**不搬顺序**，只改 `target`，
+  `rebuild_shots()` 按预览几何让别的行滑开，松手才 `move_project_to` 一次。
+- **换过模型就是灾难**：`ui.set_shots()` / `ui.set_queue()` 只在**行数变化**时调（`set_vec` 那条分支），
+  条数不变时一律 `set_row_data`——换 model 会让所有卡片组件重建，被按住那张当场没了、后续事件全丢。
+- **字号倍率和行高是两件事**：`apply_fonts()` 才把倍率落到 `Fonts.scale`，而启动时 `rebuild_*` 跑在它之前，
+  读到的是 UI 默认档（1.15）。所以 `apply_fonts()` 之后必须调 `refit_row_geometry()`
+  （三处：启动、`--set-font`、字体面板切换），否则卡片按旧档高度排、空位比卡片高。
 
 Slint 1.19 的坑（都在这里踩过，改 UI 前必读）：
 
@@ -234,7 +269,9 @@ Slint 1.19 的坑（都在这里踩过，改 UI 前必读）：
 2. `HorizontalLayout` 里再嵌 `HorizontalLayout` 会把里面的 `Text`/`Tag` 拉伸，出现 200px+ 空隙。平铺 + 隐形 spacer 代替嵌套。
 3. 组件体里**不能写** `Global.callback => {}` 或 `changed Global.prop`（解析器不支持）——全局里放 `in-out property` 当信号，组件用 `private property` 转一手再 `changed`。
 4. `ScrollView` 的滚动位置是 `content-y`（`viewport-y` 已废弃）；`ListView` 用 `visible-width`（`viewport-width` 是内容宽度，别用）。
-5. 卡片高度别写死：`Math.max(46px, lay.preferred-height)` + `clip: true`，否则字号放大到 115%/145% 会文字溢出压到下一张卡。
+5. ~~卡片高度别写死~~：工程卡与队列卡现在**必须是定高**（`h` 由 Rust 按字号倍率算，要能算 y），
+   内容用 `VerticalLayout { height: parent.height; alignment: center }` 吃掉余量。
+   行高宁高勿低——给少了文字会被 `clip` 切掉；给多了只是上下留白。
 6. **`Window` 上不要写 `width` / `height`**：写了会让组件根元素的 layout-info 变成 `min == max`（实测 1600/1600），
    Slint 的 winit 后端据此判定「窗口不可缩放」，直接摘掉 `WS_THICKFRAME` 和最大化按钮——表现就是拖不动、也没有最大化。
    初始尺寸由 Rust 侧 `window().set_size()` 给（见 `restore_win_size`），`ui/app.slint` 里最多写 `min-height`。

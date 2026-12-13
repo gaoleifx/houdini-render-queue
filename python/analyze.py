@@ -21,7 +21,18 @@ analyze.py — 在 hython 中加载 .hip，枚举可输出的缓存/渲染节点
 """
 import sys
 import json
+import re
 import argparse
+
+
+_NAT_RE = re.compile(r"(\d+)")
+
+
+def natural_key(path):
+    """路径自然序：数字段按数值比，其余段按小写比。
+    普通字符串比较会把 cache_10 排在 cache_2 前面（0,1,10,2 那种乱序）。"""
+    return [(0, int(t), "") if t.isdigit() else (1, 0, t.lower())
+            for t in _NAT_RE.split(path)]
 
 
 # 渲染类节点类型名（小写比较）
@@ -228,9 +239,9 @@ def main():
             collect_from(container, glb, nodes, seen)
         collect_from("/obj", glb, nodes, seen, sop_mode=True)
 
-        # 排序：缓存在前，渲染在后，再按路径
+        # 排序：缓存在前，渲染在后，同类按路径自然序（cache_2 在 cache_10 之前）
         order = {"cache": 0, "render": 1}
-        nodes.sort(key=lambda x: (order.get(x["category"], 9), x["path"]))
+        nodes.sort(key=lambda x: (order.get(x["category"], 9), natural_key(x["path"])))
         result["nodes"] = nodes
         sys.stdout.write("##NODES %d\n" % len(nodes))
         sys.stdout.flush()

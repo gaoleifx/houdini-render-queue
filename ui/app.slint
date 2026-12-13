@@ -3,9 +3,16 @@ import { ComboBox, ListView, ScrollView, Palette } from "std-widgets.slint";
 // 导出给 Rust：暗色下标准控件的配色只能从宿主语言设置
 export { Palette }
 
-export struct Shot { name: string, sub: string, meta: string, tone: int }
+// y / h：这一行在左栏项目画布里的绝对位置与行高。项目和执行区用的是同一套
+// 做法——位置由 Rust 按几何算好下发，界面只管 animate y，拖动时的让位就是改这两个值
+export struct Shot { name: string, sub: string, meta: string, tone: int, hip-tone: int, y: length, h: length }
 export struct OutNode { checked: bool, path: string, ntype: string, category: string, output: string, range: string, status: string, tone: int }
-export struct QTask { nid: string, title: string, shot: string, category: string, range: string, status: string, progress: int, frames: string, tone: int, host: string, seq: bool, owner: string, mine: bool }
+// hip-tone：该任务属于哪个 hip 的身份色槽（见 Hip 调色板），左栏工程卡用同一个槽
+// group-first / group-name / group-count：分组标题行，只在「分组」开关打开时显示
+// y / h：这一行在队列画布里的绝对位置与行高。队列改成绝对定位之后，
+// 位置只能由 Rust 按行几何算好下发（分组标题占的高度也要算进去），
+// 界面不再靠布局流排卡片——拖动时的「让位」就是在改这两个值
+export struct QTask { nid: string, title: string, shot: string, category: string, range: string, status: string, progress: int, frames: string, tone: int, host: string, seq: bool, owner: string, mine: bool, hip-tone: int, group-first: bool, group-name: string, group-count: string, y: length, h: length }
 
 // 设备面板一行：一台参与渲染的机器（或本机自己的执行槽）。
 // id = 0 是本机（不可调槽位、不可停用）；can-edit 控制按钮是否可点（离线机器不能调）。
@@ -25,6 +32,9 @@ export global Theme {
     // 输入框聚焦时的底：暖调提亮一档，配琥珀描边说明"正在编辑这一格"
     out property <color> well-focus: dark ? #3a3126 : #fdf4e4;
     out property <color> hover: dark ? #232830 : #efede8;
+    // 被拖起来的卡片专门一档：比 hover 再亮一截，且保持冷调——
+    // 「选中」是暖棕（accent-soft），两者要能一眼分开，所以不走同一个色相
+    out property <color> lift: dark ? #2f3641 : #ffffff;
     out property <color> row-alt: dark ? #1a1d23 : #faf9f6;
     out property <color> border: dark ? #262b33 : #e4e2dc;
     out property <color> border-2: dark ? #363c46 : #cecbc3;
@@ -76,6 +86,17 @@ global Tone {
     }
     public pure function line(t: int) -> color {
         return t == 1 ? Theme.run-line : t == 2 ? Theme.ok-line : t == 3 ? Theme.err-line : t == 4 ? Theme.accent-line : t == 5 ? Theme.teal-line : Theme.mute-line;
+    }
+}
+
+// hip 身份色：同一个 hip 永远落到同一个槽（Rust 侧 hip_slot 按 key 哈希）。
+// 只用来「配对」，不表示状态，所以避开状态色（蓝/绿/红）的语义，取低饱和的灰调彩。
+// 暗色下取提亮版，浅色下取压暗版，两种主题下都能压在卡片底上看清。
+global Hip {
+    public pure function tone(i: int) -> color {
+        return Theme.dark
+            ? (i == 1 ? #5cb3a2 : i == 2 ? #d98a9a : i == 3 ? #7fb0d8 : i == 4 ? #a8b06a : i == 5 ? #c58ab8 : #a08bd0)
+            : (i == 1 ? #1f7f6d : i == 2 ? #b3525f : i == 3 ? #2f6da3 : i == 4 ? #6c7a2e : i == 5 ? #8d4f86 : #6d4fa8);
     }
 }
 
@@ -512,6 +533,384 @@ component VRule inherits Rectangle {
     background: Theme.border;
 }
 
+// ─────────────────────────────────────────────────────────────
+// 执行区卡片。正文只写这一份：列表里的「行」和拖动时贴着指针走的
+// 「幽灵」引用同一个组件——抬起来那张必须画在所有行之上，而 Slint 没有
+// z-index，只能把它单独声明在列表末尾，正文只好抽出来共用。
+// ─────────────────────────────────────────────────────────────
+component QueueCard inherits Rectangle {
+    in property <QTask> t;
+    in property <int> i;
+    in property <length> h: 50px;
+    /// 贴着指针走的那一份：不吃鼠标，按钮也不响应
+    in property <bool> ghost: false;
+    /// 被拖走之后留在原位的空壳：内容全隐，只负责继续接收鼠标位移。
+    /// 它的 y 在拖动期间是冻住的，否则 mouse-y 会随着自己移动一起变（抖成筛子）
+    in property <bool> veiled: false;
+    in property <bool> grouped: false;
+    /// 有拖动在进行：压掉别的卡的悬停高亮
+    in property <bool> dragging: false;
+    /// 队列总行数：只为了给「下移」箭头判到没到底
+    in property <int> n: 0;
+
+    callback card-down(int, length);
+    callback card-move(int, length);
+    callback card-up();
+    callback move-up(int);
+    callback move-down(int);
+    callback cancel-me(string);
+    callback seq-toggle(string);
+
+    height: h;
+    // 抬起时阴影要画到卡片外，自己不能裁
+    clip: false;
+    border-radius: 7px;
+    background: root.veiled ? transparent
+              : t.tone == 1 ? Theme.run-soft
+              : (card-ta.has-hover && !root.dragging && !root.ghost ? Theme.hover : Theme.well);
+    border-width: root.veiled ? 0px : 1px;
+    border-color: t.tone == 1 ? Theme.run-line
+                : t.tone == 3 ? Theme.err-line
+                : t.tone == 2 ? Theme.ok-line
+                : Theme.border;
+    animate background { duration: 120ms; easing: ease-out; }
+    // 抬起 = 以**中心**为锚点纵向放大 1.05：卡片本来就贴着指针走，
+    // 上下对称地鼓一圈最像「被捏起来」，也不必再靠底边锚点躲列表间隙
+    transform-origin: { x: root.width / 2, y: root.height / 2 };
+    transform-scale-y: root.ghost ? 1.05 : 1.0;
+    animate transform-scale-y { duration: 120ms; easing: ease-out; }
+    // 阴影给固定值不跟着动：femtovg 下 blur 每帧重算过度缓冲，一做动画就掉帧
+    drop-shadow-blur: root.ghost ? 16px : 0px;
+    drop-shadow-offset-y: root.ghost ? 5px : 0px;
+    drop-shadow-color: #000000e0;
+
+    // hip 身份色条：与左栏工程卡的小方块同色，滚到中间也能对上号
+    Rectangle {
+        x: 0;
+        y: 0;
+        width: 3px;
+        height: parent.height;
+        background: Hip.tone(t.hip-tone);
+        visible: !root.veiled;
+    }
+
+    // 分组标题行：画在卡片**头顶**那 23px 里（行高已经把这段算进去了）。
+    // 用负数 y 绝对定位的好处是它永远跟着自己那张卡一起让位，不用另算一遍
+    // 被拖走的那行整行隐掉，标头也就不能留着——否则它会在原地多出一份标题
+    if root.grouped && t.group-first && !root.ghost && !root.veiled : Rectangle {
+        y: -23px;
+        x: 0;
+        width: parent.width;
+        height: 23px;
+        background: transparent;
+        // 色块用绝对定位：放进横向布局里靠 alignment 居中，
+        // 在 Slint 里会连主轴一起被推偏（试过一次，整行缩到中间）
+        Rectangle {
+            x: 2px;
+            y: (parent.height - 7px) / 2;
+            width: 7px;
+            height: 7px;
+            border-radius: 2px;
+            background: Hip.tone(t.hip-tone);
+        }
+        HorizontalLayout {
+            x: 15px;
+            y: 0;
+            width: parent.width - 15px;
+            height: parent.height;
+            spacing: 6px;
+            Text {
+                text: t.group-name;
+                font-size: Fonts.size(10.5px);
+                color: Theme.text-2;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            Text {
+                text: t.group-count;
+                font-size: Fonts.size(10px);
+                color: Theme.text-3;
+                vertical-alignment: center;
+            }
+            // 右侧补一条细线，把标题行和下面卡片视觉上分开
+            Rectangle {
+                horizontal-stretch: 1;
+                Rectangle {
+                    y: (parent.height - 1px) / 2;
+                    width: parent.width;
+                    height: 1px;
+                    background: Theme.border;
+                }
+            }
+        }
+    }
+
+    card-ta := TouchArea {
+        mouse-cursor: root.veiled ? MouseCursor.grabbing
+                   : t.mine ? MouseCursor.grab
+                   : MouseCursor.default;
+        pointer-event(ev) => {
+            // 幽灵层只是画出来的，事件一概不接（否则它会抢走下面那行的手势）
+            if (!root.ghost) {
+                if (ev.kind == PointerEventKind.down) {
+                    if (t.mine) {
+                        root.card-down(root.i, card-ta.mouse-y);
+                    }
+                } else if (ev.kind == PointerEventKind.move) {
+                    // 没按下时的 move 是纯悬停，不能算拖动
+                    if (card-ta.pressed) {
+                        root.card-move(root.i, card-ta.mouse-y);
+                    }
+                } else if (ev.kind == PointerEventKind.up
+                           || ev.kind == PointerEventKind.cancel) {
+                    root.card-up();
+                }
+            }
+        }
+    }
+
+    q-lay := VerticalLayout {
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        padding-top: 6px;
+        padding-bottom: 6px;
+        padding-left: 11px;
+        padding-right: 8px;
+        spacing: 4px;
+        // 行高是定值（要能算 y），内容比行高矮时靠居中吃掉那点余量
+        alignment: center;
+        visible: !root.veiled;
+        HorizontalLayout {
+            spacing: 4px;
+            Text {
+                text: t.title;
+                font-size: Fonts.size(11.5px);
+                font-weight: 600;
+                color: Theme.text;
+                horizontal-stretch: 1;
+                overflow: elide;
+                vertical-alignment: center;
+            }
+            // 排序箭头：到顶/到底时置灰；别人的任务也点不动——
+            // 顺序在调度中心那边，客户端只能动自己提交的那些
+            ArrowBtn { dir-up: true; can-move: t.mine && i > 0; clicked => { root.move-up(i); } }
+            ArrowBtn { dir-up: false; can-move: t.mine && i + 1 < root.n; clicked => { root.move-down(i); } }
+            IconBtn { glyph: "×"; kind: t.mine ? 1 : 0; disabled: !t.mine; clicked => { root.cancel-me(t.nid); } }
+            Badge { label: t.status; w: 42px; tone: t.tone; }
+        }
+        HorizontalLayout {
+            spacing: 6px;
+            // 执行机器：本机 / 单台机器名 / 「多机 N」
+            if t.host != "" : Tag { text: t.host; tint: Theme.teal; }
+            // 别人提交的任务：标出来，别让人以为是自己排的
+            if t.owner != "" && !t.mine : Tag { text: "来自 " + t.owner; tint: Theme.accent; }
+            Text {
+                text: t.shot + " · " + t.category + " · " + t.range;
+                font-size: Fonts.size(10px);
+                color: Theme.text-3;
+                horizontal-stretch: 1;
+                overflow: elide;
+            }
+            // 顺序执行开关：整包派一台，不切帧块。
+            // 解算类节点（依赖上一帧）必须开，否则分片后结果会错
+            Chip {
+                label: t.seq ? "顺序" : "并行";
+                w: 36px;
+                active: t.seq;
+                clicked => { root.seq-toggle(t.nid); }
+            }
+            Text {
+                text: t.frames;
+                font-size: Fonts.size(10px);
+                color: Theme.text-2;
+            }
+        }
+        Progress { value: t.progress; tone: t.tone == 0 ? 1 : t.tone; }
+    }
+}
+
+// 左栏工程卡。项目列表和执行区一样是绝对定位画布：行的 y 由 Rust 按几何算好下发，
+// 拖动时别的行 animate y 让位，被按住那张由列表末尾的幽灵层跟着指针走
+// （Slint 没有 z-index，想画在最上面只能后声明）。
+component ShotCard inherits Rectangle {
+    in property <Shot> s;
+    in property <int> i;
+    in property <length> h: 54px;
+    /// 跟着指针走的那一份：不吃鼠标，也不显示选中条 / 状态点 / 删除按钮
+    in property <bool> ghost: false;
+    /// 被拖走之后留在原位的空壳：内容全隐，只负责继续接收鼠标位移
+    in property <bool> veiled: false;
+    /// 有拖动在进行：压掉整列的悬停高亮
+    in property <bool> dragging: false;
+    /// 是不是当前选中的工程
+    in property <bool> current: false;
+
+    callback pick(int);
+    callback card-down(int, length);
+    callback card-move(int, length);
+    callback card-up();
+    callback remove(int);
+
+    // hover 判定要把删除按钮自己算进去，否则鼠标移到 × 上会闪。
+    // 拖动期间整列都不报 hover：抬起的那张比原位高一点，鼠标压着的边界
+    // 会落到被它盖住的邻居上，邻居的 × 跟着乱闪
+    property <bool> hot: !root.dragging && !root.ghost && !root.veiled
+                         && (row-ta.has-hover || del-ta.has-hover);
+    // 按下点相对卡片顶边的 y。和当前鼠标位置一减，就是「累计拖了多远」，
+    // 与卡片在列表里的位置无关，交换后也不会跳变
+    property <length> grab-y: 0px;
+    // 真的拖动过：松开时鼠标若还压在卡片上会补一个 click，
+    // 别把它当成「选中了这一张」
+    property <bool> grab-moved: false;
+
+    height: h;
+    // 抬起时阴影和放大都得溢出卡片外，所以这时不能裁；内容单行 elide，不会漏出去
+    clip: false;
+    border-radius: 6px;
+    // 抬起时换成比面板亮一档的实底，把上下相邻的卡压住；
+    // 不能用 accent-soft，那个和「选中」同色，抬起和选中会看不出来
+    background: root.veiled ? transparent
+              : root.ghost ? Theme.lift
+              : root.current ? Theme.accent-soft
+              : (root.hot ? Theme.hover : transparent);
+    border-width: root.ghost ? 1px : 0px;
+    border-color: Theme.accent-hi;
+    // 「抬起」= 以底边为锚点纵向放大 1.06：卡片向上长出约 3px，
+    // 先盖掉列表 2px 的间隙、再压上上一行的下沿，底边不动不顶下一行。
+    // 横向特意不放：卡片宽度已顶满 viewport，左右各溢出的几像素会被裁掉
+    transform-origin: { x: root.width / 2, y: root.height };
+    transform-scale-y: root.ghost ? 1.06 : 1.0;
+    animate transform-scale-y { duration: 120ms; easing: ease-out; }
+    // 深色底上纯黑阴影本身很弱，真正撑出层次的是提亮底 + 琥珀描边 + 盖住上方间隙
+    drop-shadow-blur: root.ghost ? 16px : 0px;
+    drop-shadow-offset-y: root.ghost ? 5px : 0px;
+    drop-shadow-color: #000000e0;
+
+    // 悬停层放在最底层，免得挡住其它可交互子元素。
+    // 拖动排序也走这里：按下抓取、按累计位移换算落位，松手才落库
+    row-ta := TouchArea {
+        mouse-cursor: root.veiled ? MouseCursor.grabbing : MouseCursor.pointer;
+        clicked => {
+            // 拖过再松手时鼠标还压在卡上，Slint 会补一个 click，不能当成「选中」
+            if (!root.ghost && !root.veiled && !root.grab-moved) {
+                root.pick(root.i);
+            }
+        }
+        pointer-event(ev) => {
+            if (!root.ghost) {
+                if (ev.kind == PointerEventKind.down) {
+                    root.grab-y = row-ta.mouse-y;
+                    root.grab-moved = false;
+                    // 位移的参照点留在卡片自己这里（grab-y），Rust 只收「累计拖了多远」。
+                    // 传绝对 mouse-y 的话，每次让位都会换参照物，落点越拖越偏
+                    root.card-down(root.i, 0px);
+                } else if (ev.kind == PointerEventKind.move) {
+                    // 没按下时的 move 是纯悬停，不能算拖动
+                    if (row-ta.pressed) {
+                        if (row-ta.mouse-y - root.grab-y > 4px
+                            || root.grab-y - row-ta.mouse-y > 4px) {
+                            root.grab-moved = true;
+                        }
+                        root.card-move(root.i, row-ta.mouse-y - root.grab-y);
+                    }
+                } else if (ev.kind == PointerEventKind.up
+                           || ev.kind == PointerEventKind.cancel) {
+                    root.card-up();
+                }
+            }
+        }
+    }
+
+    // 选中时的琥珀导条
+    Rectangle {
+        x: 0;
+        y: (parent.height - 24px) / 2;
+        width: 2px;
+        height: 24px;
+        border-radius: 1px;
+        background: Theme.accent;
+        opacity: root.current && !root.ghost && !root.veiled ? 1 : 0;
+    }
+
+    shot-lay := VerticalLayout {
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        padding-top: 4px;
+        padding-bottom: 4px;
+        padding-left: 10px;
+        padding-right: 24px;
+        spacing: 0px;
+        // 行高是定值（要能算 y），三行文字比行高矮时靠居中吃掉那点余量
+        alignment: center;
+        visible: !root.veiled;
+        // 名字前的小方块 = 这个 hip 的身份色，和执行区卡片左侧色条同色。
+        // 外层撑满行高、内层绝对居中：直接给 7px 方块设 alignment 会把整行推到中间
+        HorizontalLayout {
+            spacing: 6px;
+            Rectangle {
+                width: 7px;
+                vertical-stretch: 1;
+                Rectangle {
+                    y: (parent.height - 7px) / 2;
+                    width: 7px;
+                    height: 7px;
+                    border-radius: 2px;
+                    background: Hip.tone(root.s.hip-tone);
+                }
+            }
+            Text {
+                text: root.s.name;
+                font-size: Fonts.size(12px);
+                font-weight: 600;
+                color: root.current ? Theme.accent : Theme.text;
+                overflow: elide;
+                horizontal-stretch: 1;
+            }
+        }
+        Text { text: root.s.sub; font-size: Fonts.size(10px); color: Theme.text-3; overflow: elide; }
+        // 制作版本 / 使用版本 + 节点数量
+        Text { text: root.s.meta; font-size: Fonts.size(10px); color: Theme.text-3; overflow: elide; }
+    }
+
+    // 状态点：悬停时让位给删除按钮
+    Rectangle {
+        x: parent.width - 11px;
+        y: (parent.height - 5px) / 2;
+        width: 5px;
+        height: 5px;
+        border-radius: 2.5px;
+        background: Tone.fg(root.s.tone);
+        visible: !root.hot && !root.ghost && !root.veiled;
+    }
+
+    // 排序靠拖动整张卡片（见上面的 row-ta）：不再放 ▲▼ 按钮。
+    // 删除该工程（连同它在执行区里的任务）
+    del := Rectangle {
+        x: parent.width - 23px;
+        y: (parent.height - 17px) / 2;
+        width: 17px;
+        height: 17px;
+        border-radius: 4px;
+        visible: root.hot && !root.ghost && !root.veiled;
+        background: del-ta.has-hover ? Theme.err-soft : transparent;
+        Text {
+            text: "×";
+            font-size: Fonts.size(12px);
+            color: Theme.err;
+            width: parent.width;
+            height: parent.height;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+        del-ta := TouchArea {
+            mouse-cursor: pointer;
+            clicked => { root.remove(root.i); }
+        }
+    }
+}
+
 export component AppWindow inherits Window {
     title: "Houdini 渲染队列";
     // 标题栏 / 任务栏图标：与 exe 内嵌图标（assets/app.ico）同一套设计
@@ -555,8 +954,61 @@ export component AppWindow inherits Window {
 
     in-out property <[Shot]> shots;
     in-out property <int> current-shot: 0;
+    /// 正在被拖动的那张工程卡的**组件下标**（-1 = 没在拖）。拖动期间列表不重排，
+    /// 所以这个下标就是按下时的位置、全程不变：被拖那行靠它隐成空壳，幽灵层靠它定位
+    in-out property <int> drag-shot: -1;
+    /// 工程行高。Rust 按字号倍率算好，行 / 空位 / 幽灵三处共用这一个数——
+    /// 布局和几何各算一套的话，差一两像素就露馅
+    in property <length> shot-row-h: 54px;
+    /// 项目画布总高：行数 × 行高 + 间隙，也由 Rust 算
+    in property <length> shot-total-h: 0px;
+    /// 被拖那行最终落在哪（内容坐标）。空位就画在这个 y 上
+    in property <length> shot-gap-y: 0px;
+    /// 抬起来那张工程卡的数据快照。拖动期间它不会再变，复制一份就够
+    in-out property <Shot> drag-row-shot;
+    /// 按下时那张卡的 y（幽灵层换算的起点）
+    in-out property <length> shot-drag-home-y: 0px;
+    /// 指针相对按下点的纵向位移。界面自己算，不过引擎，所以每帧实时
+    in-out property <length> shot-drag-dy: 0px;
     in property <[OutNode]> nodes;
     in property <[QTask]> queue;
+    /// 正在被拖动的队列卡片 id（空串 = 没在拖）。只用来告诉 Rust「这张卡被按住了」，
+    /// 以及拖动期间压掉别的卡的悬停高亮；画抬起态一律看 drag-slot
+    in-out property <string> drag-task: "";
+    /// 被按住的卡片**组件下标**（-1 = 没在拖）。
+    /// 画抬起态必须用它而不是 drag-task：拖动期间列表不换位，但数据会因进度回报刷新，
+    /// 按 id 认人会在数据刷新的那一帧把抬起态弄丢
+    in-out property <int> drag-slot: -1;
+    /// 松手后会落到哪一格（-1 = 没在拖）。这个值现在只给逻辑用：
+    /// 落点由「空位描边」画出来，不再是一条线
+    in-out property <int> drag-target: -1;
+    /// 队列行高。Rust 按字号倍率算好，行 / 空位 / 幽灵三处共用这一个数——
+    /// 布局和几何各算一套的话，差一两像素就露馅（卡片压住下一张）
+    in property <length> queue-row-h: 50px;
+    /// 队列画布总高：行数 × 行高 + 间隙 + 分组标题，也由 Rust 算
+    in property <length> queue-total-h: 0px;
+    /// 被拖那行最终落在哪（内容坐标）。空位就画在这个 y 上
+    in property <length> drag-gap-y: 0px;
+    /// 抬起来那张卡的数据快照。拖动期间它不会再变，所以复制一份就够
+    in-out property <QTask> drag-row;
+    /// 已按下、还没越过起拖阈值
+    in-out property <bool> drag-armed: false;
+    /// 按下点相对卡片顶边的 y
+    in-out property <length> drag-grab: 0px;
+    /// 指针相对按下点的纵向位移。界面自己算，不过引擎，所以每帧实时
+    in-out property <length> drag-dy: 0px;
+    /// 拖动开始时那张卡的 y（幽灵层和指针换算的起点）
+    in-out property <length> drag-home-y: 0px;
+    /// 拖动中自动滚过的距离。要补进落位换算里，并且让幽灵层抵住滚动不飘
+    in-out property <length> auto-scroll: 0px;
+    /// 自动滚动的临时量（Timer 里算完就丢，放这里是因为回调里不能声明变量）
+    in-out property <length> scroll-step: 0px;
+    in-out property <length> scroll-to: 0px;
+    /// 指针在队列视口里的 y：幽灵层贴着指针，反推它得到（滚动时也不漂）
+    property <length> drag-ptr-y: root.drag-home-y + root.drag-dy
+                                 + root.auto-scroll + queue-sv.content-y + root.drag-grab;
+    /// 执行区是否显示 hip 分组标题行（配色恒开，分组可关）
+    in-out property <bool> queue-grouped: false;
     in property <string> log-text;
     in property <string> project-count;
     in property <string> queue-count;
@@ -595,7 +1047,7 @@ export component AppWindow inherits Window {
     in-out property <bool> multi-on: false;
     /// 本机是否加入渲染队列（贡献算力）。与「能不能提交任务」无关：提交恒可用。
     in-out property <bool> join-pool: true;
-    /// 单机模式下本机是唯一算力，关掉队列就不动，所以此时开关置灰
+    /// 只有操作端还没连上调度中心时置灰（起不出 worker）；其余情况随时可切
     in-out property <bool> join-pool-available: false;
     /// 开关下面那行说明（已加入 N 槽 / 未加入 / 本机没有 Houdini …）
     in-out property <string> join-pool-hint: "";
@@ -634,11 +1086,51 @@ export component AppWindow inherits Window {
         }
     }
 
+    // 拖到队列上下边缘时自动滚动。不做这件事，长队列拖到一半就得松手、
+    // 滚轮、再拖一次，那点体感损失比任何动效都大
+    drag-scroll-timer := Timer {
+        interval: 16ms;
+        running: false;
+        triggered => {
+            if (root.drag-slot < 0) {
+                drag-scroll-timer.running = false;
+                root.scroll-step = 0px;
+            } else {
+                root.scroll-step = 0px;
+                if (root.drag-ptr-y < 30px) {
+                    root.scroll-step = -(30px - root.drag-ptr-y) * 0.32;
+                } else if (root.drag-ptr-y > queue-sv.visible-height - 30px) {
+                    root.scroll-step = (root.drag-ptr-y - queue-sv.visible-height + 30px) * 0.32;
+                }
+                if (root.scroll-step != 0px) {
+                    // 滚到头会被夹住，所以只累「实际滚了多少」
+                    root.scroll-to = Math.max(-(q-content.height - queue-sv.visible-height),
+                                              Math.min(0px, queue-sv.content-y + root.scroll-step));
+                    root.auto-scroll += root.scroll-to - queue-sv.content-y;
+                    queue-sv.content-y = root.scroll-to;
+                }
+            }
+        }
+    }
+
     callback add-files();
     callback drop-transfer(data: data-transfer);
     callback shot-selected(int);
     callback remove-project(int);
+    /// 工程卡片拖动排序（顺序决定中栏节点分组与执行区队列的先后）：
+    /// 按下 / 拖动中（累计纵向位移, 单行高度）/ 松开
+    callback shot-drag-start(int);
+    callback shot-drag-move(int, float, float);
+    callback shot-drag-end();
     callback toggle-node(int);
+    /// 执行区卡片拖动排序（决定任务谁先谁后跑）。
+    /// 按下发任务 id；拖动中发**组件下标**——拖动会重排队列，卡片里的 id 会变成
+    /// 邻居的，拿 id 认不出来；组件下标在整个拖动过程中不变，正好当身份用
+    callback task-drag-start(string);
+    callback task-drag-move(int, float, float);
+    callback task-drag-end();
+    /// 执行区「分组」开关：显示 / 隐藏 hip 分组标题行
+    callback toggle-queue-group();
     callback range-edited(int, string);
     /// 回车 / 失焦提交帧范围，只有这里的结果才写回模型
     callback range-committed(int, string);
@@ -822,93 +1314,79 @@ export component AppWindow inherits Window {
                         }
                         Rule { }
                         shots-sv := ScrollView {
-                            VerticalLayout {
+                            // 工程卡靠鼠标拖动排序，不能让它被 ScrollView 抢走：
+                            // 默认 mouse-drag-pan-enabled = true，列表一长（能纵向平移）就会
+                            // 在超过 4px 时把拖动判成滚动。滚轮不受这个开关影响，照旧能滚。
+                            mouse-drag-pan-enabled: false;
+                            // 和执行区队列同一套：绝对定位画布 + 末尾幽灵层。
+                            // 每行的 y 由 Rust 按行几何算好下发，界面只管 animate y，
+                            // 别的行于是自己滑开让位——布局流里做不到这个效果
+                            shot-content := Rectangle {
                                 // 宽度绑面板内宽（不是 root 也不是 ScrollView 自己），
                                 // 面板一缩放卡片就跟着走，且不会和 ScrollView 的
                                 // preferred-width 形成互相依赖
                                 width: left-body.width - 18px;
-                                spacing: 2px;
-                                for shot[i] in root.shots: card := Rectangle {
-                                    // hover 判定要把删除按钮自己算进去，否则鼠标移到 × 上会闪
-                                    property <bool> hot: row-ta.has-hover || del-ta.has-hover;
-                                    // 高度按三行文字实际撑开（字号倍率 115%~145% 时 46px 装不下，
-                                    // 文字会溢出卡片压到下一张上），再夹一层 clip 兜底
-                                    height: Math.max(46px, card-lay.preferred-height);
-                                    clip: true;
+                                // 至少撑满视口：ScrollView 在内容比视口矮时会把内容垂直居中，
+                                // 工程少的时候卡片就浮在中间、顶上留一块空
+                                height: root.shot-total-h < parent.height
+                                    ? parent.height
+                                    : root.shot-total-h;
+                                for shot[i] in root.shots : ShotCard {
+                                    x: 0;
+                                    width: parent.width;
+                                    y: shot.y;
+                                    h: shot.h;
+                                    // 让位就是这一句：别的行按新几何换 y，界面自己滑过去
+                                    animate y { duration: 150ms; easing: ease-out; }
+                                    s: shot;
+                                    i: i;
+                                    current: i == root.current-shot;
+                                    dragging: root.drag-shot >= 0;
+                                    // 被拖走的那一行留在原地当空壳。它的 y 在拖动期间是冻住的
+                                    // （Rust 预览时不写它），里面的 TouchArea 才能稳定报位移
+                                    veiled: root.drag-shot == i;
+                                    pick(idx) => { root.shot-selected(idx); }
+                                    card-down(idx, dy) => { root.shot-drag-start(idx); }
+                                    card-move(idx, dy) => {
+                                        // 步长 = 行高 + 2px 间隙，和 Rust 侧几何用的是同一个数
+                                        root.shot-drag-move(idx, dy / 1px,
+                                                            root.shot-row-h / 1px + 2);
+                                    }
+                                    card-up() => { root.shot-drag-end(); }
+                                    remove(idx) => { root.remove-project(idx); }
+                                }
+                                // 空位：被拖那张最终会落到的位置，只留一圈描边
+                                if root.drag-shot >= 0 : Rectangle {
+                                    x: 0;
+                                    y: root.shot-gap-y;
+                                    // 空位跟着落点滑，跨格时不跳
+                                    animate y { duration: 150ms; easing: ease-out; }
+                                    width: parent.width;
+                                    height: root.shot-row-h;
                                     border-radius: 6px;
-                                    background: i == root.current-shot ? Theme.accent-soft
-                                              : (card.hot ? Theme.hover : transparent);
-                                    // 悬停层放在最底层，免得挡住其它可交互子元素
-                                    row-ta := TouchArea {
-                                        mouse-cursor: pointer;
-                                        clicked => { root.shot-selected(i); }
-                                    }
-                                    // 选中时的琥珀导条
-                                    Rectangle {
-                                        x: 0;
-                                        y: (parent.height - 24px) / 2;
-                                        width: 2px;
-                                        height: 24px;
-                                        border-radius: 1px;
-                                        background: Theme.accent;
-                                        opacity: i == root.current-shot ? 1 : 0;
-                                    }
-                                    card-lay := VerticalLayout {
-                                        width: parent.width;
-                                        padding-top: 4px;
-                                        padding-bottom: 4px;
-                                        padding-left: 10px;
-                                        padding-right: 24px;
-                                        spacing: 0px;
-                                        Text {
-                                            text: shot.name;
-                                            font-size: Fonts.size(12px);
-                                            font-weight: 600;
-                                            color: i == root.current-shot ? Theme.accent : Theme.text;
-                                            overflow: elide;
-                                        }
-                                        Text { text: shot.sub; font-size: Fonts.size(10px); color: Theme.text-3; overflow: elide; }
-                                        // 制作版本 / 使用版本 + 节点数量
-                                        Text { text: shot.meta; font-size: Fonts.size(10px); color: Theme.text-3; overflow: elide; }
-                                    }
-                                    // 状态点：悬停时让位给删除按钮
-                                    Rectangle {
-                                        x: parent.width - 11px;
-                                        y: (parent.height - 5px) / 2;
-                                        width: 5px;
-                                        height: 5px;
-                                        border-radius: 2.5px;
-                                        background: Tone.fg(shot.tone);
-                                        visible: !card.hot;
-                                    }
-                                    // 删除该工程（连同它在执行区里的任务）
-                                    del := Rectangle {
-                                        x: parent.width - 23px;
-                                        y: (parent.height - 17px) / 2;
-                                        width: 17px;
-                                        height: 17px;
-                                        border-radius: 4px;
-                                        visible: card.hot;
-                                        background: del-ta.has-hover ? Theme.err-soft : transparent;
-                                        Text {
-                                            text: "×";
-                                            font-size: Fonts.size(12px);
-                                            color: Theme.err;
-                                            width: parent.width;
-                                            height: parent.height;
-                                            horizontal-alignment: center;
-                                            vertical-alignment: center;
-                                        }
-                                        del-ta := TouchArea {
-                                            mouse-cursor: pointer;
-                                            clicked => { root.remove-project(i); }
-                                        }
-                                    }
+                                    border-width: 1px;
+                                    border-color: Theme.accent-line;
+                                    background: transparent;
+                                }
+                                // 幽灵层：声明在所有行之后 → 永远画在最上面。
+                                // 少了这一份，往下拖时卡片会被下面的行盖住
+                                if root.drag-shot >= 0 : ShotCard {
+                                    ghost: true;
+                                    s: root.drag-row-shot;
+                                    i: root.drag-shot;
+                                    h: root.shot-row-h;
+                                    x: 0;
+                                    width: parent.width;
+                                    // 在内容坐标里贴着指针：起点 + 位移
+                                    y: root.shot-drag-home-y + root.shot-drag-dy;
+                                    dragging: true;
                                 }
                                 if root.shots.length == 0 : Text {
+                                    y: 0;
                                     text: "拖入 hip 文件或文件夹\n或点 + 添加";
                                     font-size: Fonts.size(11px);
                                     color: Theme.text-3;
+                                    width: parent.width;
                                     horizontal-alignment: center;
                                     wrap: word-wrap;
                                     height: 64px;
@@ -1114,6 +1592,13 @@ export component AppWindow inherits Window {
                             Tag { text: "QUEUE"; }
                             Tag { text: root.queue-count; tint: Theme.text-2; }
                             Rectangle { horizontal-stretch: 1; }
+                            // 分组标题行开关：关掉就是纯配色（卡片少时更紧凑），打开能看清每组边界
+                            Chip {
+                                label: "分组";
+                                w: 40px;
+                                active: root.queue-grouped;
+                                clicked => { root.toggle-queue-group(); }
+                            }
                             Chip { label: "清空完成"; w: 58px; clicked => { root.clear-finished(); } }
                             // 重新开始：清零所有帧进度并重跑整批。误触代价高（会重渲所有帧），
                             // 所以做成两步：先点亮成「确认重跑」，4 秒内再点一次才执行
@@ -1135,88 +1620,132 @@ export component AppWindow inherits Window {
                             }
                         }
                         Rule { }
-                        queue-sv := ScrollView {
-                            VerticalLayout {
-                                width: q-body.width - 18px;
-                                spacing: 5px;
-                                for t[i] in root.queue: Rectangle {
-                                    // 同左栏：高度跟内容走，大字号下不会压到下一张卡片
-                                    height: Math.max(50px, q-lay.preferred-height);
-                                    clip: true;
-                                    border-radius: 7px;
-                                    background: t.tone == 1 ? Theme.run-soft : (card-ta.has-hover ? Theme.hover : Theme.well);
-                                    border-width: 1px;
-                                    border-color: t.tone == 1 ? Theme.run-line
-                                                : t.tone == 3 ? Theme.err-line
-                                                : t.tone == 2 ? Theme.ok-line
-                                                : Theme.border;
-                                    card-ta := TouchArea { }
-                                    q-lay := VerticalLayout {
+                        // 队列区 = 一块绝对定位画布 + 末尾的幽灵层。
+                        // 每一行的 y 由 Rust 按行几何算好下发（行高、5px 间隙、分组标题占的高度），
+                        // 拖动时 Rust 把「先把这行抽出来、再插到 target」的预览 y 写回模型，
+                        // 于是别的行自己滑开让位、空位正好落在落点上——界面只管 animate y。
+                        q-wrap := Rectangle {
+                            vertical-stretch: 1;
+                            background: transparent;
+
+                            queue-sv := ScrollView {
+                                x: 0;
+                                y: 0;
+                                width: parent.width;
+                                height: parent.height;
+                                // 卡片靠鼠标拖动排序，别让 ScrollView 把按住拖动判成滚动
+                                // （滚轮不受影响）
+                                mouse-drag-pan-enabled: false;
+
+                                q-content := Rectangle {
+                                    width: q-wrap.width - 18px;
+                                    // 高度必须**至少撑满视口**：ScrollView 在内容比视口矮时会把内容
+                                    // 垂直居中（不是贴顶），队列少的时候卡片就浮在中间、顶上留一大块空。
+                                    // 撑满之后内容永远 ≥ 视口，y=0 才是真的顶部，滚动范围也不会多出来
+                                    height: root.queue-total-h < q-wrap.height
+                                        ? q-wrap.height
+                                        : root.queue-total-h;
+                                    background: transparent;
+
+                                    for r[i] in root.queue : QueueCard {
+                                        x: 0;
                                         width: parent.width;
-                                        padding-top: 6px;
-                                        padding-bottom: 6px;
-                                        padding-left: 8px;
-                                        padding-right: 8px;
-                                        spacing: 4px;
-                                        HorizontalLayout {
-                                            spacing: 4px;
-                                            Text {
-                                                text: t.title;
-                                                font-size: Fonts.size(11.5px);
-                                                font-weight: 600;
-                                                color: Theme.text;
-                                                horizontal-stretch: 1;
-                                                overflow: elide;
-                                                vertical-alignment: center;
-                                            }
-                                            // 排序箭头：到顶/到底时置灰；别人的任务也点不动——
-                                            // 顺序在调度中心那边，客户端只能动自己提交的那些
-                                            ArrowBtn { dir-up: true; can-move: t.mine && i > 0; clicked => { root.task-up(t.nid); } }
-                                            ArrowBtn { dir-up: false; can-move: t.mine && i + 1 < root.queue.length; clicked => { root.task-down(t.nid); } }
-                                            IconBtn { glyph: "×"; kind: t.mine ? 1 : 0; disabled: !t.mine; clicked => { root.task-cancel(t.nid); } }
-                                            Badge { label: t.status; w: 42px; tone: t.tone; }
+                                        y: r.y;
+                                        h: r.h;
+                                        // 让位就是这一句：别的行按新几何换 y，界面自己滑过去
+                                        animate y { duration: 150ms; easing: ease-out; }
+                                        t: r;
+                                        i: i;
+                                        n: root.queue.length;
+                                        grouped: root.queue-grouped;
+                                        dragging: root.drag-slot >= 0;
+                                        // 被拖走的那一行留在原地当空壳。它的 y 在拖动期间是冻住的
+                                        // （Rust 预览时不写它），里面的 TouchArea 才能稳定报 mouse-y
+                                        veiled: root.drag-slot == i;
+
+                                        card-down(idx, my) => {
+                                            root.drag-grab = my;
+                                            root.drag-dy = 0px;
+                                            root.drag-armed = true;
+                                            root.drag-home-y = r.y;
                                         }
-                                        HorizontalLayout {
-                                            spacing: 6px;
-                                            // 执行机器：本机 / 单台机器名 / 「多机 N」
-                                            if t.host != "" : Tag { text: t.host; tint: Theme.teal; }
-                                            // 别人提交的任务：标出来，别让人以为是自己排的
-                                            if t.owner != "" && !t.mine : Tag { text: "来自 " + t.owner; tint: Theme.accent; }
-                                            Text {
-                                                text: t.shot + " · " + t.category + " · " + t.range;
-                                                font-size: Fonts.size(10px);
-                                                color: Theme.text-3;
-                                                horizontal-stretch: 1;
-                                                overflow: elide;
-                                            }
-                                            // 顺序执行开关：整包派一台，不切帧块。
-                                            // 解算类节点（依赖上一帧）必须开，否则分片后结果会错
-                                            Chip {
-                                                label: t.seq ? "顺序" : "并行";
-                                                w: 36px;
-                                                active: t.seq;
-                                                clicked => { root.task-sequential(t.nid); }
-                                            }
-                                            Text {
-                                                text: t.frames;
-                                                font-size: Fonts.size(10px);
-                                                color: Theme.text-2;
+                                        card-move(idx, my) => {
+                                            if (root.drag-slot < 0) {
+                                                // 越过 3px 才算开始拖：按下就抬起，误触会闪一下
+                                                if (root.drag-armed
+                                                    && (my - root.drag-grab > 3px
+                                                        || root.drag-grab - my > 3px)) {
+                                                    root.drag-row = r;
+                                                    root.auto-scroll = 0px;
+                                                    root.task-drag-start(r.nid);
+                                                    drag-scroll-timer.running = true;
+                                                }
+                                            } else {
+                                                root.drag-dy = my - root.drag-grab;
+                                                // 步长 = 行高 + 5px 间隙。自动滚动过的量也算进位移，
+                                                // 否则滚到边缘时指针没动、落点也跟着不动
+                                                root.task-drag-move(i,
+                                                                    (root.drag-dy + root.auto-scroll) / 1px,
+                                                                    root.queue-row-h / 1px + 5);
                                             }
                                         }
-                                        Progress { value: t.progress; tone: t.tone == 0 ? 1 : t.tone; }
+                                        card-up() => {
+                                            root.drag-armed = false;
+                                            root.drag-dy = 0px;
+                                            root.auto-scroll = 0px;
+                                            drag-scroll-timer.running = false;
+                                            root.task-drag-end();
+                                        }
+                                        move-up(idx) => { root.task-up(r.nid); }
+                                        move-down(idx) => { root.task-down(r.nid); }
+                                        cancel-me(nid) => { root.task-cancel(nid); }
+                                        seq-toggle(nid) => { root.task-sequential(nid); }
+                                    }
+
+                                    // 空位：被拖那张最终会落到的位置，只留一圈描边。
+                                    // 被拖的那行自己已经隐掉了，这里补的就是「洞」的样子
+                                    if root.drag-slot >= 0 : Rectangle {
+                                        x: 0;
+                                        y: root.drag-gap-y;
+                                        // 空位跟着落点滑，跨格时不跳
+                                        animate y { duration: 150ms; easing: ease-out; }
+                                        width: parent.width;
+                                        height: root.queue-row-h;
+                                        border-radius: 7px;
+                                        border-width: 1px;
+                                        border-color: Theme.accent-line;
+                                        background: transparent;
+                                    }
+
+                                    // 幽灵层：声明在所有行之后 → 永远画在最上面。
+                                    // 少了这一份，往下拖时卡片会被下方那些「后声明」的行盖住
+                                    if root.drag-slot >= 0 : QueueCard {
+                                        ghost: true;
+                                        t: root.drag-row;
+                                        i: root.drag-slot;
+                                        h: root.queue-row-h;
+                                        x: 0;
+                                        width: parent.width;
+                                        // 在内容坐标里贴着指针：起点 + 位移 + 自动滚过的量。
+                                        // 最后一项让它在滚动时抵住不动（滚的是内容的 y）
+                                        y: root.drag-home-y + root.drag-dy + root.auto-scroll;
+                                        dragging: true;
                                     }
                                 }
-                                if root.queue.length == 0 : Text {
-                                    text: "勾选节点即自动入队\n缓存排在渲染之前";
-                                    font-size: Fonts.size(11px);
-                                    color: Theme.text-3;
-                                    horizontal-alignment: center;
-                                    height: 64px;
-                                    vertical-alignment: center;
-                                    wrap: word-wrap;
-                                }
+                            }
+
+                            if root.queue.length == 0 : Text {
+                                text: "勾选节点即自动入队\n缓存排在渲染之前";
+                                font-size: Fonts.size(11px);
+                                color: Theme.text-3;
+                                width: parent.width;
+                                height: 64px;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                                wrap: word-wrap;
                             }
                         }
+
                     }
                 }
 

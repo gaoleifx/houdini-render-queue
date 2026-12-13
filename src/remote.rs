@@ -870,10 +870,10 @@ impl Hub {
                         break;
                     }
                     let resumed = resume.len() as u32;
-                    // 握手完成，恢复成不限制（超时是抓「连上来不说话」的）
-                    if let Some(s) = &ctl {
-                        let _ = s.set_read_timeout(None);
-                    }
+                    // 握手完成，恢复成不限制（超时是抓「连上来不说话」的）。
+                    // 用 reader 里的 socket 而不是 ctl：两者是同一底层连接，但 ctl 是
+                    // try_clone 的产物，万一它没建出来（理论上可能）这里就漏清了。
+                    let _ = reader.get_ref().set_read_timeout(None);
                     let mut p = self.pool.lock().unwrap();
                     // 同一台机器重连（worker 重启 / 网络抖了一下）：把它的旧条目清掉，
                     // 否则设备面板会随着每次重连多出一行「离线」。
@@ -1201,6 +1201,12 @@ impl Hub {
             thread::sleep(Duration::from_millis(150));
             return;
         }
+
+        // 验完身份就算握手完成，必须把 30 秒握手超时清掉。
+        // 不清的话这条连接空闲 30 秒就会被 read_line 判超时 → 断开 → 操作端重连，
+        // 日志里就是每 30 秒一次的「操作端断开 / 以操作端接入」。worker 分支
+        // （serve_conn 里）一直是清的，只有这里漏了。
+        let _ = reader.get_ref().set_read_timeout(None);
 
         // 同一台机器重连：先把旧连接顶掉，否则每断一次就多一条，快照会发两遍
         {

@@ -11,6 +11,7 @@ mod fonts;
 mod frames;
 mod houdini;
 mod model;
+mod natsort;
 mod pyproc;
 mod queue;
 mod remote;
@@ -121,12 +122,52 @@ struct LinkState {
     why: String,
 }
 
+/// 工程卡片的拖动排序进行态。
+///
+/// 和执行区同一套：拖动期间**列表顺序冻结**，只有 `target` 在变——被按住的那张卡
+/// 由界面末尾的幽灵层跟着指针走，别的行靠「预览几何」让位。真正的搬动只发生一次：
+/// 松手时。
+///
+/// `from` 是按下时那张卡的行（整个拖动过程不变，作为位移原点，也是幽灵层的数据来源）；
+/// `target` 是松手后的落位；`total` 是按下时的工程数（条数一变就说明卡片组件会被
+/// 重建，那只手再也收不到 up，得主动收尾）。
+struct ProjDrag {
+    from: usize,
+    target: usize,
+    total: usize,
+}
+
+/// 执行区卡片拖动排序的进行态。
+///
+/// 拖动期间**列表顺序冻结**，只有 `target` 在变：被按住的那张卡由界面自己跟着
+/// 鼠标走（纯 Slint 内层的 y），这里只负责「松手该落到第几行」和一条落点提示。
+/// 这么设计是因为 Slint 没有 translate、布局位置也没法补间——实时换位只能硬跳，
+/// 而且拖动中一旦换位，被按住那个组件里装的会变成邻居的数据，显示的内容对不上。
+///
+/// `id` 是身份（列表不换位时下标也稳，但操作端要靠 id 发指令）；
+/// `from` 是按下时的行，整个拖动过程不变，作为位移原点；`target` 是松手后的落位。
+struct TaskDrag {
+    id: String,
+    from: usize,
+    target: usize,
+    /// 按下时的队列条数。拖动中条数一变就说明卡片组件会被重建（那只手再也收不到
+    /// up 事件），得主动把拖动收尾——见 Event::Queue 里那段
+    total: usize,
+}
+
 struct App {
     projects: Vec<Project>,
     /// 当前中栏展示的节点索引 (项目下标, 节点下标)
     visible: Vec<(usize, usize)>,
     /// 节点表的模型本身（界面共用这一份）：勾选只改对应行，不重建整个列表
     node_rows: Rc<VecModel<OutNode>>,
+    /// 左栏工程卡片的模型本身。拖动排序时按行就地改写：换 model 会销毁
+    /// 正在被拖的那张卡片，拖动当场断掉（后续 move/up 都收不到）
+    shot_rows: Rc<VecModel<Shot>>,
+    /// 工程拖动排序的进行态；`None` = 没在拖
+    proj_drag: Option<ProjDrag>,
+    /// 执行区卡片拖动排序的进行态；`None` = 没在拖
+    task_drag: Option<TaskDrag>,
     /// 执行区的任务定义（顺序即执行顺序）
     jobs: Vec<JobSpec>,
     /// 引擎回推的任务快照
@@ -146,6 +187,9 @@ struct App {
     search: String,
     filter: i32,
     only_unadded: bool,
+    /// 执行区是否显示 hip 分组标题行。状态留在 Rust 侧：回调里直接翻转这个字段，
+    /// 不去读界面属性（读回来的值不可靠时，会出现「只能关、不能开」的单向开关）。
+    queue_grouped: bool,
     log: Vec<String>,
     log_dirty: bool,
     installs: Vec<houdini::HoudiniInstall>,
@@ -289,47 +333,146 @@ fn rebuild_devices(ui: &AppWindow, app: &App) {
     ui.set_devices(ModelRc::new(VecModel::from(list)));
 }
 
-fn rebuild_shots(ui: &AppWindow, app: &App) {
-    let shots: Vec<Shot> = app
-        .projects
+/// 左栏工程卡的行高：三行文字（名字 12px、副行 10px、meta 10px）+ 上下各 4px 内边距。
+///
+/// 和执行区 `queue_row_h()` 同一个思路——行高必须是**能算出来的定值**，否则画布的
+/// 绝对几何没法排。卡片内容比行高矮时靠 `alignment: center` 吃掉余量，所以这里
+/// 宁可给得宽松一点，也不能少给（少了文字会被裁）。
+fn shot_row_h(scale: f32) -> f32 {
+    (SHOT_H_BASE * scale + 8.0).max(SHOT_H_MIN)
+}
+
+/// 每行的 y 与画布总高。工程列表没有分组标题，就是「行高 + 间隙」的等差。
+fn shot_geom(n: usize, row_h: f32) -> (Vec<f32>, f32) {
+    let ys: Vec<f32> = (0..n).map(|i| i as f32 * (row_h + SHOT_GAP)).collect();
+    let total = if n == 0 {
+        0.0
+    } else {
+        n as f32 * (row_h + SHOT_GAP) - SHOT_GAP
+    };
+    (ys, total)
+}
+
+/// 一张工程卡的行数据。`y` / `h` 是它在项目画布里的绝对位置，由 `shot_geom()`
+/// 算好传进来——界面不再靠布局流排卡片，拖动让位全靠这两个值。
+fn shot_of(p: &Project, y: f32, h: f32) -> Shot {
+    let mut tone = 2;
+    let mut sub = p.file_name();
+    let mut meta = String::new();
+    if p.loading {
+        tone = 1;
+        meta = "解析中…".into();
+    } else if let Some(e) = &p.error {
+        // 错误信息可能带多行 hython 输出，左栏只取第一行
+        tone = 3;
+        meta = truncate(e.lines().next().unwrap_or(""), 40);
+    } else {
+        let caches = p.nodes.iter().filter(|n| n.cat() == Category::Cache).count();
+        let renders = p.nodes.len() - caches;
+        // 自动识别到的制作版本与实际使用版本不一致时，把两者都写出来
+        let vtxt = match &p.auto_version {
+            Some(v) if p.pinned && !v.eq_ignore_ascii_case(&p.houdini) => {
+                format!("v{v} → {}", p.houdini)
+            }
+            Some(v) => format!("v{v}"),
+            None => format!("v{}", p.houdini),
+        };
+        meta = format!("{vtxt} · 缓存{caches} 渲染{renders}");
+    }
+    if sub.is_empty() {
+        sub = p.shot.clone();
+    }
+    Shot {
+        name: p.shot.clone().into(),
+        sub: sub.into(),
+        meta: meta.into(),
+        tone,
+        hip_tone: hip_slot(&p.key),
+        y,
+        h,
+    }
+}
+
+fn rebuild_shots(ui: &AppWindow, app: &mut App) {
+    let n = app.projects.len();
+    let model = &app.shot_rows;
+    // 拖动中：几何按「已经挪到 target」算，行数据仍按原下标写——别的行于是自己滑开，
+    // 空位正好落在落点上。进度/解析状态顺手重建一次也不会把让位弹回去。
+    // 被拖那一行整行跳过：它的 y 必须冻住，否则里面 TouchArea 的 mouse-y 会跟着
+    // 自己一起跑（等于自己喂自己），拖动会抖成筛子
+    let drag = app
+        .proj_drag
+        .as_ref()
+        .filter(|d| model.row_count() == n && d.total == n && d.from < n && d.target < n);
+    let mut order: Vec<usize> = (0..n).collect();
+    if let Some(d) = drag {
+        move_item_to(&mut order, d.from, d.target);
+    }
+    let row_h = shot_row_h(font_scale(ui));
+    let (ys, total) = shot_geom(n, row_h);
+    // 空位 = 被拖那行在预览顺序里的 y，也就是它最终要落的地方
+    let mut gap = 0.0f32;
+    if model.row_count() == n {
+        for p in 0..n {
+            if drag.map(|d| d.from) == Some(order[p]) {
+                gap = ys[p];
+                continue;
+            }
+            model.set_row_data(order[p], shot_of(&app.projects[order[p]], ys[p], row_h));
+        }
+    } else {
+        // 行数变了才换模型的内容：条数不变时只改行（set_row_data），
+        // 换成新模型会让所有卡片组件重建，正被按住那一张当场没了、后续事件全丢
+        let rows: Vec<Shot> = (0..n)
+            .map(|p| shot_of(&app.projects[order[p]], ys[p], row_h))
+            .collect();
+        model.set_vec(rows);
+        // 行数变化时才（重新）把模型交给界面。这条路径只在「首次填充 / 增删工程」时走到，
+        // 那时组件本来就要重建；拖动中条数变了会被下面那段收尾清掉
+        ui.set_shots(ModelRc::from(model.clone()));
+    }
+    ui.set_shot_row_h(row_h);
+    ui.set_shot_total_h(total);
+    ui.set_shot_gap_y(gap);
+    ui.set_project_count(n.to_string().into());
+
+    // 拖动中工程数变了（新增/删除）：卡片组件会被整体重建，那只手再也收不到 up，
+    // 不主动收尾就一直停在「抬起」态、还空着一行
+    if app.proj_drag.as_ref().is_some_and(|d| d.total != n) {
+        app.proj_drag = None;
+        ui.set_drag_shot(-1);
+        ui.set_shot_drag_dy(0.0);
+        ui.set_shot_gap_y(0.0);
+    }
+}
+
+/// 把当前工程顺序写进 meta。用 key 列表而不是给 projects 加列：
+/// 老库零迁移，新增的工程自然排到末尾（apply_project_order 里找不到就放最后）。
+fn save_project_order(app: &App) {
+    let keys: Vec<&str> = app.projects.iter().map(|p| p.key.as_str()).collect();
+    let json = serde_json::to_string(&keys).unwrap_or_default();
+    app.ui_db.set_meta("project_order", &json);
+}
+
+/// 启动时按保存的顺序重排工程。缺失 key（后来新增）排到末尾，
+/// meta 里已不存在的 key（后来删除）直接忽略。
+fn apply_project_order(db: &Db, projects: &mut Vec<Project>) {
+    let Some(raw) = db.get_meta("project_order") else {
+        return;
+    };
+    let Ok(order) = serde_json::from_str::<Vec<String>>(&raw) else {
+        return;
+    };
+    sort_projects_by_order(&order, projects);
+}
+
+fn sort_projects_by_order(order: &[String], projects: &mut Vec<Project>) {
+    let pos: HashMap<&str, usize> = order
         .iter()
-        .map(|p| {
-            let mut tone = 2;
-            let mut sub = p.file_name();
-            let mut meta = String::new();
-            if p.loading {
-                tone = 1;
-                meta = "解析中…".into();
-            } else if let Some(e) = &p.error {
-                // 错误信息可能带多行 hython 输出，左栏只取第一行
-                tone = 3;
-                meta = truncate(e.lines().next().unwrap_or(""), 40);
-            } else {
-                let caches = p.nodes.iter().filter(|n| n.cat() == Category::Cache).count();
-                let renders = p.nodes.len() - caches;
-                // 自动识别到的制作版本与实际使用版本不一致时，把两者都写出来
-                let vtxt = match &p.auto_version {
-                    Some(v) if p.pinned && !v.eq_ignore_ascii_case(&p.houdini) => {
-                        format!("v{v} → {}", p.houdini)
-                    }
-                    Some(v) => format!("v{v}"),
-                    None => format!("v{}", p.houdini),
-                };
-                meta = format!("{vtxt} · 缓存{caches} 渲染{renders}");
-            }
-            if sub.is_empty() {
-                sub = p.shot.clone();
-            }
-            Shot {
-                name: p.shot.clone().into(),
-                sub: sub.into(),
-                meta: meta.into(),
-                tone,
-            }
-        })
+        .enumerate()
+        .map(|(i, k)| (k.as_str(), i))
         .collect();
-    ui.set_shots(ModelRc::new(VecModel::from(shots)));
-    ui.set_project_count(app.projects.len().to_string().into());
+    projects.sort_by_key(|p| pos.get(p.key.as_str()).copied().unwrap_or(usize::MAX));
 }
 
 /// 版本下拉的候选项：第一项是「自动」（跟随 hip 里记录的制作版本），
@@ -573,12 +716,14 @@ fn short_job(id: &str) -> String {
 }
 
 /// `me` 是操作端自己的主机名：`None` 表示本机就是调度中心，一切任务都归自己管。
-fn qtask_of(v: &JobView, me: Option<&str>) -> QTask {
+/// `group` 是 (本组首张, 组名, 本组任务数)，只有首张才显示标题行。
+fn qtask_of(v: &JobView, me: Option<&str>, group: (bool, String, usize), y: f32, h: f32) -> QTask {
     let mine = match me {
         None => true,
         // 老数据 owner 是空串（没有这个字段的年代存的），只有调度中心能动
         Some(h) => !v.owner.is_empty() && v.owner == h,
     };
+    let (first, gname, gcount) = group;
     QTask {
         nid: v.id.clone().into(),
         title: v.title.clone().into(),
@@ -593,22 +738,183 @@ fn qtask_of(v: &JobView, me: Option<&str>) -> QTask {
         seq: v.sequential,
         owner: v.owner.clone().into(),
         mine,
+        hip_tone: hip_slot(project_key_of(&v.id)),
+        group_first: first,
+        group_name: gname.into(),
+        group_count: if first {
+            format!("· {gcount} 个任务")
+        } else {
+            String::new()
+        }
+        .into(),
+        // 行在画布里的位置：拖动让位全靠它，界面直接拿来当 y 用
+        y,
+        h,
     }
+}
+
+/// 任务 id 是 `工程key::节点路径@主机名`，取回工程 key（也就是 hip 的完整路径）。
+fn project_key_of(job_id: &str) -> &str {
+    job_id.split("::").next().unwrap_or(job_id)
+}
+
+/// hip 身份色槽数，与 ui/app.slint 里 `Hip.tone()` 的分支数必须一致。
+const HIP_SLOTS: u64 = 6;
+
+/// hip 的身份色槽：同一个 hip 永远同一色。
+///
+/// 用哈希而不是「按工程在列表里的序号」：工程增删、上下移动之后颜色不该整体换一遍，
+/// 否则用户刚记住的颜色就失效了。
+fn hip_slot(key: &str) -> i32 {
+    // FNV-1a：够短、分布均匀，不引依赖
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in key.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100_0000_01b3);
+    }
+    (h % HIP_SLOTS) as i32
+}
+
+/// 分组标题用的 hip 名：工程 key 的文件名去扩展名。
+/// 操作端没有工程列表（队列只来自对端快照），所以不能靠 project 查，只能从 job id 里取。
+fn hip_label_of(job_id: &str, fallback: &str) -> String {
+    let key = project_key_of(job_id);
+    let stem = std::path::Path::new(key)
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    if stem.is_empty() {
+        fallback.to_string()
+    } else {
+        stem
+    }
+}
+
+/// 把「按工程排好序」的 key 序列切成连续组，返回每行的 (是否组首, 组内任务数)。
+///
+/// 只认**相邻**的同一个 key：队列允许手动上下移任务，移开之后就不再算同组，
+/// 这里不做「按 key 归并」，否则显示顺序和实际执行顺序会对不上。
+fn group_split(keys: &[&str]) -> Vec<(bool, usize)> {
+    let mut out = vec![(false, 0usize); keys.len()];
+    let mut i = 0;
+    while i < keys.len() {
+        let mut j = i + 1;
+        while j < keys.len() && keys[j] == keys[i] {
+            j += 1;
+        }
+        out[i] = (true, j - i);
+        i = j;
+    }
+    out
+}
+
+
+// ───────────────────────── 队列行几何 ─────────────────────────
+// 队列从「布局流排卡片」改成了「绝对定位画布」：拖动时别的卡要让位、抬起的那张
+// 要浮在所有行之上，这两件事都要求界面随时知道每一行的像素位置。
+// 位置只在这里算一处——界面直接拿走 queue-row-h / queue-total-h / drag-gap-y，
+// 自己不再推位置（两处各算一套的话，差一两像素就露馅：卡片压住下一张）。
+
+/// 行高基数。乘字号倍率但不低于 50px；取 45 是为了让默认 1.15 档算出 51.75px，
+/// 与改版前卡片实际的 50~52px 基本一致，不至于一升级整列就变胖
+const ROW_H_BASE: f32 = 45.0;
+const ROW_H_MIN: f32 = 50.0;
+/// 卡片之间的间隙，与界面里画布的排布同值
+const ROW_GAP: f32 = 5.0;
+/// 分组标题行高度：界面上是卡片头顶那个负数 y 的子元素
+const HEADER_H: f32 = 23.0;
+
+/// 左栏工程卡的行高基准。三行文字（12/10/10，行高约 1.4 倍）撑起来约 46px，
+/// 再给上下各 4px 内边距，乘字号倍率后留一点余量
+const SHOT_H_BASE: f32 = 46.0;
+const SHOT_H_MIN: f32 = 46.0;
+/// 工程卡之间的间隙（比执行区紧，左栏本来就密）
+const SHOT_GAP: f32 = 2.0;
+
+fn queue_row_h(scale: f32) -> f32 {
+    (ROW_H_BASE * scale).max(ROW_H_MIN)
+}
+
+fn font_scale(ui: &AppWindow) -> f32 {
+    let si = (ui.get_font_size_index().max(0) as usize).min(FONT_SCALES.len() - 1);
+    FONT_SCALES[si]
+}
+
+/// 每行的 y 与画布总高。分组标题的高度算在它下面那张卡的头上：
+/// 卡片用负数 y 把标题画在头顶，标题于是永远跟着自己那张卡一起让位
+fn queue_geom(firsts: &[bool], row_h: f32, grouped: bool) -> (Vec<f32>, f32) {
+    let mut ys = Vec::with_capacity(firsts.len());
+    let mut cursor = 0.0f32;
+    for &first in firsts {
+        if grouped && first {
+            cursor += HEADER_H;
+        }
+        ys.push(cursor);
+        cursor += row_h + ROW_GAP;
+    }
+    let total = if firsts.is_empty() {
+        0.0
+    } else {
+        cursor - ROW_GAP
+    };
+    (ys, total)
 }
 
 fn rebuild_queue(ui: &AppWindow, app: &App) {
     let me = app.back.client().map(|c| c.me().to_string());
     let me = me.as_deref();
+    let n = app.views.len();
     let model = ui.get_queue();
-    if model.row_count() == app.views.len() {
-        for (i, v) in app.views.iter().enumerate() {
-            model.set_row_data(i, qtask_of(v, me));
+    // 拖动中：几何按「已经挪到 target」算，行数据仍按原下标写——这样进度回报顺手
+    // 把队列刷一遍，也不会把让位弹回去。被拖的那一行整行跳过：它的 y 必须冻住，
+    // 否则里面那个 TouchArea 的 mouse-y 会跟着自己一起跑（等于自己喂自己）
+    let drag = app
+        .task_drag
+        .as_ref()
+        .filter(|d| model.row_count() == n && d.total == n && d.from < n && d.target < n);
+    let mut order: Vec<usize> = (0..n).collect();
+    if let Some(d) = drag {
+        move_item_to(&mut order, d.from, d.target);
+    }
+    // 分组信息按「当前队列顺序」现算：views 已经按工程顺序排好（见 reorder_jobs_by_project），
+    // 所以相邻同 key 就是同一组。分组标题行只在「分组」开关打开时渲染，这里恒算好备用。
+    let keys: Vec<&str> = order
+        .iter()
+        .map(|&oi| project_key_of(&app.views[oi].id))
+        .collect();
+    let flags = group_split(&keys);
+    let firsts: Vec<bool> = flags.iter().map(|f| f.0).collect();
+    let row_h = queue_row_h(font_scale(ui));
+    let (ys, total) = queue_geom(&firsts, row_h, app.queue_grouped);
+    let make = |p: usize| {
+        let v = &app.views[order[p]];
+        let (first, count) = flags[p];
+        qtask_of(
+            v,
+            me,
+            (first, hip_label_of(&v.id, &v.shot), count),
+            ys[p],
+            row_h,
+        )
+    };
+    // 空位 = 被拖那行在预览顺序里的 y，也就是它最终要落的地方
+    let mut gap = 0.0f32;
+    if model.row_count() == n {
+        for p in 0..n {
+            if drag.map(|d| d.from) == Some(order[p]) {
+                gap = ys[p];
+                continue;
+            }
+            model.set_row_data(order[p], make(p));
         }
     } else {
-        let rows: Vec<QTask> = app.views.iter().map(|v| qtask_of(v, me)).collect();
+        let rows: Vec<QTask> = (0..n).map(make).collect();
         ui.set_queue(ModelRc::new(VecModel::from(rows)));
     }
-    ui.set_queue_count(app.views.len().to_string().into());
+    ui.set_queue_row_h(row_h);
+    ui.set_queue_total_h(total);
+    ui.set_drag_gap_y(gap);
+    ui.set_queue_count(n.to_string().into());
 
     let running = app
         .views
@@ -884,8 +1190,368 @@ fn remove_project(ui: &AppWindow, app: &mut App, idx: usize) {
     rebuild_queue(ui, app);
 }
 
-// ───────────────────────── 帧范围编辑 ─────────────────────────
-// 「输入过程」和「生效」必须分开。TextInput 每敲一个字符都会触发 edited，
+/// 拖动排序的两个纯计算：位移→落位下标、以及「搬走 + 插入」的移动语义。
+/// 单独拆出来是因为它们最容易算错（夹紧边界、跨多格），而界面部分不好写单测。
+fn drag_target(from: usize, want: i32, len: usize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    (from as i32 + want).clamp(0, len as i32 - 1) as usize
+}
+
+/// 拖动落位：把「累计位移（像素）」换算成目标行，带 ±0.62 格的滞回。
+///
+/// 直接 `round` 会在半格处反复翻转——鼠标停在 0.5 格附近手抖 1px，落点就在两行
+/// 之间来回跳，看起来像「卡住了在抽搐」。这里要求越过 0.62 格才换，中间的稳定区
+/// 有 1.24 格宽，手抖（通常 <0.1 格）碰不到边。一甩手跨很多格时循环会一路收敛，
+/// 不会一次只挪一行。
+fn drag_slot(delta: f32, step: f32, from: usize, cur: usize, len: usize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let last = len - 1;
+    if !delta.is_finite() || !step.is_finite() || step < 8.0 {
+        return cur.min(last);
+    }
+    const HYST: f32 = 0.62;
+    let mut c = cur.min(last) as i32;
+    loop {
+        // 相对「当前落位」偏了几格。用 cur 而不是 from 做基准，才能连续跨多格
+        let rel = delta / step - (c - from as i32) as f32;
+        if rel > HYST && c < last as i32 {
+            c += 1;
+        } else if rel < -HYST && c > 0 {
+            c -= 1;
+        } else {
+            return c as usize;
+        }
+    }
+}
+
+/// 每行属于第几组（分组标题行靠它画：同 group id 的连续段是一组）。
+fn group_ids(keys: &[&str]) -> Vec<usize> {
+    let mut out = vec![0usize; keys.len()];
+    let mut g = 0usize;
+    for i in 0..keys.len() {
+        if i > 0 && keys[i] != keys[i - 1] {
+            g += 1;
+        }
+        out[i] = g;
+    }
+    out
+}
+
+/// 分组开启时把落位夹在本组内。
+///
+/// 跨组换位会把任务插到别的工程那段中间，破坏「同一工程的任务在队列里连续」这条
+/// 不变量（分组标题行就是照它画的）。顺带也躲掉了一个老误差：组标题行高 23px
+/// 没算进「一行多高」的步长里，跨组时落点会早/晚半张卡。
+fn clamp_to_group(gids: &[usize], from: usize, target: usize) -> usize {
+    let Some(g) = gids.get(from) else {
+        return target;
+    };
+    let start = gids.iter().position(|x| x == g).unwrap_or(0);
+    let end = gids.iter().rposition(|x| x == g).map_or(gids.len(), |i| i + 1);
+    target.clamp(start, end.saturating_sub(1))
+}
+
+/// 把 `cur` 处的工程搬到 `target` 处，中间的元素顺次让位。
+///
+/// 用 remove + insert 而不是 swap：swap 只交换两端，跨两格以上时中间的工程
+/// 会留在原地，拖动看起来像「卡片乱跳」。
+fn move_project_to(projects: &mut Vec<Project>, cur: usize, target: usize) {
+    move_item_to(projects, cur, target);
+}
+
+/// 通用版：拖到第 `target` 位（执行区的任务列表也用它）
+fn move_item_to<T>(v: &mut Vec<T>, cur: usize, target: usize) {
+    if cur >= v.len() || target >= v.len() || cur == target {
+        return;
+    }
+    let x = v.remove(cur);
+    v.insert(target, x);
+}
+
+/// 拖动开始：记下按下的那张卡，顺序此刻不动。
+///
+/// 幽灵层要照着一张卡画，但拖动期间它已经隐进「空壳」里了，所以先把行数据复制一份；
+/// 起点 y 也一并记下——幽灵层的坐标就是 `起点 + 位移`，不跟着几何变化走。
+fn begin_project_drag(ui: &AppWindow, app: &mut App, idx: usize) {
+    let n = app.projects.len();
+    if idx >= n {
+        app.proj_drag = None;
+        ui.set_drag_shot(-1);
+        return;
+    }
+    app.proj_drag = Some(ProjDrag {
+        from: idx,
+        target: idx,
+        total: n,
+    });
+    if let Some(row) = app.shot_rows.row_data(idx) {
+        ui.set_shot_drag_home_y(row.y);
+        ui.set_drag_row_shot(row);
+    }
+    ui.set_shot_drag_dy(0.0);
+    ui.set_drag_shot(idx as i32);
+}
+
+/// 拖动中：`delta` 是相对按下点的累计纵向位移，`step` 是单行高度（行高 + 间隙）。
+///
+/// 位移的参照物始终是「按下时那个卡片组件」——它的 y 在拖动期间被冻住，所以每次都能
+/// 从原点重新算落位，不需要累加、也不会越拖越偏。
+/// 这里**不搬顺序**：只记「松手会落到第几行」，让 `rebuild_shots` 按预览几何把别的行滑开。
+fn project_drag_move(ui: &AppWindow, app: &mut App, idx: usize, delta: f32, step: f32) {
+    let Some(d) = app.proj_drag.as_ref() else { return };
+    // 拖动中所有卡片都在报位移（各自坐标系里算出来的），只认被按下的那一张。
+    // 用组件下标比，不能用 key：行数据会因预览/解析状态刷新而换人
+    if idx != d.from {
+        return;
+    }
+    if !delta.is_finite() || !step.is_finite() || step < 4.0 {
+        return;
+    }
+    // 幽灵层每帧都要跟手，所以这个值放在「落位没变就返回」之前
+    ui.set_shot_drag_dy(delta);
+    // 跨过半行就落位：四舍五入，和鼠标的位移感一致
+    let want = (delta / step).round() as i32;
+    let target = drag_target(d.from, want, app.projects.len());
+    if target == d.target {
+        return;
+    }
+    if let Some(d) = app.proj_drag.as_mut() {
+        d.target = target;
+    }
+    // 顺序此刻不动，只重算几何：别的行滑开、空位落到 target
+    rebuild_shots(ui, app);
+}
+
+/// 拖动结束：真的挪过位置才搬工程、落库、重排队列、写日志。
+///
+/// 只是点一下选中时 `target == from`，这里什么都不做；顺序偏好靠 `save_project_order`
+/// 写进 meta，重启后由 `apply_project_order` 还原。
+fn end_project_drag(ui: &AppWindow, app: &mut App) {
+    let Some(d) = app.proj_drag.take() else {
+        ui.set_drag_shot(-1);
+        return;
+    };
+    ui.set_drag_shot(-1);
+    ui.set_shot_drag_dy(0.0);
+    ui.set_shot_gap_y(0.0);
+    if d.target == d.from || d.target >= app.projects.len() || d.from >= app.projects.len() {
+        // 没挪窝：把让位弹回原样
+        rebuild_shots(ui, app);
+        return;
+    }
+
+    // 选中项跟着被拖的那张卡走，别让中栏突然跳到别的工程。
+    // 顺序还没搬，此刻的 current-shot 指的就是原来那个工程，按 key 重新定位即可
+    let sel_key = usize::try_from(ui.get_current_shot().max(0))
+        .ok()
+        .and_then(|i| app.projects.get(i))
+        .map(|p| p.key.clone());
+    move_project_to(&mut app.projects, d.from, d.target);
+    if let Some(k) = sel_key {
+        if let Some(pos) = app.projects.iter().position(|p| p.key == k) {
+            ui.set_current_shot(pos as i32);
+        }
+    }
+
+    let name = app.projects[d.target].shot.clone();
+    let pos = d.target + 1;
+    save_project_order(app);
+    reorder_jobs_by_project(app);
+    sync_jobs(app);
+    push_log(
+        app,
+        format!("{}  工程顺序调整：{} 拖到第 {} 位", pyproc::now_hms(), name, pos),
+    );
+    rebuild_shots(ui, app);
+    // 中栏还停着拖动前的那个工程的节点，落位后统一重建一次
+    rebuild_nodes(ui, app);
+}
+
+/// 执行区任务按工程顺序重排：同一工程内的相对顺序（缓存先于渲染、提交先后）
+/// 保持不变，只把整组按左栏的顺序挪。`slice::sort_by_key` 是稳定排序，
+/// 正好满足「组内不变」。
+fn reorder_jobs_by_project(app: &mut App) {
+    if app.back.is_client() {
+        // 操作端不持有任务顺序（顺序在调度中心那边），本地 app.jobs 恒空
+        return;
+    }
+    sort_jobs_by_project_order(&app.projects, &mut app.jobs);
+}
+
+fn sort_jobs_by_project_order(projects: &[Project], jobs: &mut Vec<JobSpec>) {
+    let order: HashMap<&str, usize> = projects
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (p.key.as_str(), i))
+        .collect();
+    jobs.sort_by_key(|j| order.get(j.project_key.as_str()).copied().unwrap_or(usize::MAX));
+}
+
+// ───────────────────────── 执行区卡片拖动排序 ─────────────────────────
+// 交互和左栏工程卡一致（按下抓取 / 按累计位移换算落位 / 松手收尾），但落位不是
+// 自己搬本地列表就完事——队列顺序由引擎持有（操作端还在对端），所以每次跨位都
+// 发一条「挪到第 N 位」的指令，界面等引擎快照回来再变。
+
+fn begin_task_drag(ui: &AppWindow, app: &mut App, id: &str) {
+    // 行号从当前快照现查：拖动开始这一刻它就是第几行。
+    // 整段拖动里列表顺序冻结，所以这个下标不会再漂
+    let Some(i) = app.views.iter().position(|v| v.id == id) else {
+        finish_drag_ui(ui);
+        app.task_drag = None;
+        return;
+    };
+    app.task_drag = Some(TaskDrag {
+        id: id.to_string(),
+        from: i,
+        target: i,
+        total: app.views.len(),
+    });
+    // 幽灵层要照着一张卡画，但拖动期间它已经隐进「空壳」里了，所以先复制一份数据
+    if let Some(row) = ui.get_queue().row_data(i) {
+        ui.set_drag_row(row);
+    }
+    ui.set_drag_task(id.into());
+    ui.set_drag_slot(i as i32);
+    ui.set_drag_target(i as i32);
+}
+
+/// 拖动收尾时把界面上那三个"正在拖"的标记一起清掉。
+///
+/// 三处都要清：卡片抬起态看 `drag-slot`、落点线看 `drag-target`、其余卡片的悬停
+/// 抑制看 `drag-task`。漏一个就会出现"松手后还有东西留在抬起状态"。
+fn finish_drag_ui(ui: &AppWindow) {
+    ui.set_drag_task("".into());
+    ui.set_drag_slot(-1);
+    ui.set_drag_target(-1);
+}
+
+fn task_drag_move(ui: &AppWindow, app: &mut App, idx: usize, delta: f32, step: f32) {
+    // 拖动中每个被按住的卡片都会报位移，认**组件下标**：拖动期间列表不换位，
+    // 下标稳定；任务 id 会因为进度回报刷新而在这张卡里变成别的任务
+    let Some((from, cur)) = app
+        .task_drag
+        .as_ref()
+        .filter(|d| d.from == idx)
+        .map(|d| (d.from, d.target))
+    else {
+        return;
+    };
+    let len = app.views.len();
+    let mut target = drag_slot(delta, step, from, cur, len);
+    // 分组开启时不许跨组：跨组会把任务插到别的工程那段中间，分组标题行就乱了
+    if app.queue_grouped {
+        let keys: Vec<&str> = app.views.iter().map(|v| project_key_of(&v.id)).collect();
+        target = clamp_to_group(&group_ids(&keys), from, target);
+    }
+    if target == cur {
+        return;
+    }
+    if let Some(d) = app.task_drag.as_mut() {
+        d.target = target;
+    }
+    // 只改落点，顺序 / 数据库 / 引擎一个都不碰
+    ui.set_drag_target(target as i32);
+    // 几何跟着目标走：别的行按「已经插到 target」重排一遍。写的是行数据不是换 model，
+    // 卡片组件不重建，界面里的 animate y 自己滑过去——这就是「让位」
+    rebuild_queue(ui, app);
+}
+
+fn end_task_drag(ui: &AppWindow, app: &mut App) {
+    let Some(d) = app.task_drag.take() else {
+        finish_drag_ui(ui);
+        return;
+    };
+    finish_drag_ui(ui);
+    if d.target == d.from {
+        // 拖回原位也要重建一次：中途让位过的行得滑回去
+        rebuild_queue(ui, app);
+        return;
+    }
+
+    if app.back.is_client() {
+        // 操作端：顺序在对端，一条相对位移过去让它一次搬到位
+        // （以前每跨一格发一条，对端要连做几次全表重排）
+        if let Some(c) = app.back.client() {
+            c.move_job(d.id.clone(), d.target as i32 - d.from as i32);
+        }
+    } else if let Some(i) = app.jobs.iter().position(|j| j.id == d.id) {
+        // 本地：一次搬到位，只同步一次。引擎的 SetJobs 会按新顺序重写 jobs.ord，
+        // 所以拖完不需要另外存 meta
+        move_item_to(&mut app.jobs, i, d.target);
+        sync_jobs(app);
+        // 视图顺序就地改掉，界面立刻到位，不用等引擎回推那一下
+        if let Some(v) = app.views.iter().position(|v| v.id == d.id) {
+            move_item_to(&mut app.views, v, d.target);
+        }
+    } else {
+        rebuild_queue(ui, app);
+        return;
+    }
+    // 落位后按真实顺序重排几何：预览时被冻住的那一行这时才会回到自己的槽位
+    rebuild_queue(ui, app);
+
+    let title = d
+        .id
+        .rsplit(':')
+        .next()
+        .unwrap_or(&d.id)
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .to_string();
+    push_log(
+        app,
+        format!(
+            "{}  队列顺序调整：{} 挪到第 {} 位",
+            pyproc::now_hms(),
+            title,
+            d.target + 1
+        ),
+    );
+}
+
+/// 界面回归专用：不抓鼠标，直接把「拖到第 to 行」走一遍。
+/// `release = false` 停在拖动中途，供快照截幽灵层；`true` 会松手，走真的落位重排。
+fn debug_drag_to(ui: &AppWindow, from: usize, to: i32, frac: f32, release: bool) {
+    let Some(row) = ui.get_queue().row_data(from) else {
+        return;
+    };
+    ui.set_drag_home_y(row.y);
+    ui.set_drag_row(row.clone());
+    ui.set_drag_armed(false);
+    ui.invoke_task_drag_start(row.nid.clone());
+    let step = ui.get_queue_row_h() + 5.0;
+    let dy = ((to - from as i32) as f32 + frac) * step;
+    ui.set_drag_dy(dy);
+    ui.invoke_task_drag_move(from as i32, dy, step);
+    eprintln!(
+        "drag-sim: row_h={} total={} home_y={} dy={} gap_y={}",
+        ui.get_queue_row_h(),
+        ui.get_queue_total_h(),
+        row.y,
+        dy,
+        ui.get_drag_gap_y()
+    );
+    for i in 0..ui.get_queue().row_count() {
+        if let Some(r) = ui.get_queue().row_data(i) {
+            eprintln!("drag-sim: #{i} y={} first={} {}", r.y, r.group_first, r.title);
+        }
+    }
+    if release {
+        ui.set_drag_dy(0.0);
+        ui.invoke_task_drag_end();
+        let ids: Vec<String> = (0..ui.get_queue().row_count())
+            .filter_map(|i| ui.get_queue().row_data(i).map(|r| r.title.to_string()))
+            .collect();
+        eprintln!("drag-sim: 落位后 = {ids:?}");
+    }
+}
+
+// ───────────────────────── 帧范围编辑 ─────────────────────────// 「输入过程」和「生效」必须分开。TextInput 每敲一个字符都会触发 edited，
 // 而 1001-1050 改成 1001-1060 的路上必然经过 「1001-」/「1001-106」 这种中间态，
 // 它们在语义上一定非法（结束帧还没打完 / 比起始帧小）。所以：
 //   edited    → 只记草稿、只决定描边颜色；不写库、不重建、不报错、不覆盖输入
@@ -1120,6 +1786,9 @@ fn start_analyze(app: &mut App, idx: usize) {
         }
         match res {
             Ok(out) => {
+                let mut nodes = out.data.nodes.clone();
+                // 解析结果也过一遍：Python 侧已经排过，这里兜住老脚本 / 手改过的 JSON
+                sort_nodes(&mut nodes);
                 let payload = AnalyzePayload {
                     houdini: out
                         .data
@@ -1127,7 +1796,7 @@ fn start_analyze(app: &mut App, idx: usize) {
                         .clone()
                         .unwrap_or_else(|| hython.display().to_string()),
                     global: out.data.global.default_range(),
-                    nodes: out.data.nodes.clone(),
+                    nodes,
                 };
                 let _ = tx.send(Event::Analyzed {
                     key,
@@ -1342,6 +2011,16 @@ fn apply_fonts(ui: &AppWindow, fams: &[fonts::Family], family_idx: usize, size_i
     g.set_body(body.into());
     g.set_path(fonts::path_family(body, fams).into());
     g.set_scale(FONT_SCALES[si]);
+}
+
+/// 字号换了就得把两块画布的行几何重算一遍。
+///
+/// 行高（`queue_row_h` / `shot_row_h`）是跟着字号倍率算的，而倍率在 `apply_fonts`
+/// 里才落到界面全局。启动时 `rebuild_*` 跑在字体生效之前，读到的是默认档：
+/// 卡片按 1.15 档的高度排好，字体却已经是 1.45 档 —— 结果卡片互相压、空位比卡片高。
+fn refit_row_geometry(ui: &AppWindow, app: &mut App) {
+    rebuild_shots(ui, app);
+    rebuild_queue(ui, app);
 }
 
 /// 字体下拉的状态：全量列表、过滤后的可见项、以及真正生效的那一款。
@@ -1654,6 +2333,7 @@ fn main() -> Result<(), slint::PlatformError> {
 
     // 启动时逐个 hip 认一遍制作版本；没被手动锁定的工程顺手修正到正确安装
     let mut projects = ui_db.load_projects();
+    apply_project_order(&ui_db, &mut projects);
     for p in projects.iter_mut() {
         p.auto_version = houdini::detect_hip_version(&p.hip);
         if !p.pinned {
@@ -1684,24 +2364,25 @@ fn main() -> Result<(), slint::PlatformError> {
         load_ranges(&ui_db)
     };
 
+    // 执行区「分组」开关：默认关（只有配色），用户开过一次就记住
+    let queue_grouped = ui_db
+        .get_meta("queue_group")
+        .map(|v| v == "1")
+        .unwrap_or(false);
+    ui.set_queue_grouped(queue_grouped);
+
     // 多机执行：默认不开。设备面板里一键开启（不用记命令行参数）；带 `--listen`
     // 启动则自动开。口令没给就自动生成一个，避免同网段的人随手连上来领活。
     let multi: Rc<RefCell<Option<Arc<remote::Hub>>>> = Rc::new(RefCell::new(None));
 
     // 「本机加入渲染队列」默认值：
     // - 操作端：库里记的偏好，默认 false（它过去 slots=0 不干活，保持升级前后一致）；
-    // - `--listen` 起的调度中心：库里记的偏好，默认 true；
-    // - 单机：恒 true。本地 lane 就是唯一的算力，关掉队列永远不动，
-    //   所以这时库里的值不采信（用户上次可能在操作端上关过它）。
+    // - 调度中心 / 单机：库里记的偏好，默认 true。
+    // 三种角色都认库里的值。这个开关只回答「本机出不出算力」，用户关掉就该记住，
+    // 回到单机也一样 —— 面板上有提示、点「开始」时还会再警告一次，不会悄悄卡住。
     let join_pool = {
         let saved = ui_db.get_meta("join_pool").map(|v| v == "1");
-        if target.is_some() {
-            saved.unwrap_or(false)
-        } else if listen_port().is_some() {
-            saved.unwrap_or(true)
-        } else {
-            true
-        }
+        saved.unwrap_or(target.is_none())
     };
 
     let (evt_tx, evt_rx) = mpsc::channel::<Event>();
@@ -1723,6 +2404,9 @@ fn main() -> Result<(), slint::PlatformError> {
         projects,
         visible: Vec::new(),
         node_rows: Rc::new(VecModel::from(Vec::<OutNode>::new())),
+        shot_rows: Rc::new(VecModel::from(Vec::<Shot>::new())),
+        proj_drag: None,
+        task_drag: None,
         jobs,
         views: Vec::new(),
         workers: Vec::new(),
@@ -1733,6 +2417,7 @@ fn main() -> Result<(), slint::PlatformError> {
         search: String::new(),
         filter: 0,
         only_unadded: false,
+        queue_grouped,
         log: Vec::new(),
         log_dirty: true,
         installs,
@@ -1805,18 +2490,25 @@ fn main() -> Result<(), slint::PlatformError> {
     ) {
         let a = app.borrow();
         let multi_on = multi.borrow().is_some();
-        // 单机模式没有别的算力可接，关掉只会让队列永远不动，所以不给关
-        let available = a.back.is_client() || multi_on;
+        // 这个开关只回答一个问题：本机出不出算力。任何时候都能切，不受多机开关影响。
+        // 唯一的例外是操作端还没连上调度中心——那时起不出 worker，切了也是假的。
+        let available = !a.back.is_client() || a.peer_addr.is_some();
         ui.set_join_pool(a.join_pool);
         ui.set_join_pool_available(available);
         let hint = if !available {
-            "单机模式：本机就是唯一的算力，不能关闭".to_string()
+            "还没连上调度中心，本机暂时无法接入".to_string()
         } else if !a.join_pool {
-            "未加入：只提交任务，不参与渲染".to_string()
+            if multi_on || a.back.is_client() {
+                "未加入：只提交任务，不参与渲染".to_string()
+            } else {
+                "未加入：本机不出算力，任务会一直停在排队".to_string()
+            }
         } else if a.installs.is_empty() {
             "已加入：本机没检测到 Houdini，只能接安装版本匹配的任务".to_string()
-        } else {
+        } else if multi_on || a.back.is_client() {
             format!("已加入：{} 槽，其他机器会把帧派过来", a.concurrency)
+        } else {
+            format!("已加入：{} 槽（单机）", a.concurrency)
         };
         ui.set_join_pool_hint(hint.into());
     }
@@ -1917,7 +2609,8 @@ fn main() -> Result<(), slint::PlatformError> {
                             format!("监听 0.0.0.0:{multi_port} · worker：{}", hub.join_hint())
                                 .into(),
                         );
-                        // 多机一开，本机这个开关才可动
+                        // 多机开关只影响「有没有别人能接活」，本机那个开关一直可动；
+                        // 这里刷一次是因为提示文案要跟着变（单机 / 已接入）
                         refresh_join_ui(&ui, &app, &multi);
                     }
                     push_log(
@@ -1945,16 +2638,22 @@ fn main() -> Result<(), slint::PlatformError> {
         let ui_weak = ui.as_weak();
         let app = app.clone();
         let multi = multi.clone();
-        let apply = apply_join.clone();
         Rc::new(move || {
             let Some(hub) = multi.borrow_mut().take() else {
                 return;
             };
             hub.stop();
             app.borrow().back.send(Cmd::DetachHub);
-            // 回到单机：本机 lane 是唯一算力，之前关掉的必须打开，否则队列停着没人跑
+            // 回到单机，本机就是唯一算力。这里**不替用户改开关**（开关归用户），
+            // 但本机没加入的话得说清楚，否则看起来像程序卡死。
             if !app.borrow().join_pool {
-                apply(true);
+                push_log(
+                    &mut app.borrow_mut(),
+                    format!(
+                        "{}  注意：本机未加入渲染队列，单机模式下任务不会开始",
+                        pyproc::now_hms()
+                    ),
+                );
             }
             if let Some(ui) = ui_weak.upgrade() {
                 ui.set_multi_on(false);
@@ -1994,7 +2693,7 @@ fn main() -> Result<(), slint::PlatformError> {
 
     {
         let mut a = app.borrow_mut();
-        rebuild_shots(&ui, &a);
+        rebuild_shots(&ui, &mut a);
         // 节点表界面和 Rust 侧共用同一份模型，之后只改行不换模型
         ui.set_nodes(ModelRc::from(a.node_rows.clone()));
         rebuild_nodes(&ui, &mut a);
@@ -2048,6 +2747,8 @@ fn main() -> Result<(), slint::PlatformError> {
             p.refresh(&ui);
         }
         apply_fonts(&ui, &picker.borrow().all, fi, si);
+        // 字号倍率此刻才落到界面：两块画布的行高按新档重算，否则卡片和几何对不上
+        refit_row_geometry(&ui, &mut app.borrow_mut());
         // 迁移：这次解析出的族名写回库，下次就不必再猜下标
         {
             let a = app.borrow();
@@ -2073,6 +2774,9 @@ fn main() -> Result<(), slint::PlatformError> {
             p.refresh(&ui);
             ui.set_font_size_index(ns as i32);
             apply_fonts(&ui, &p.all, nf, ns);
+            drop(p);
+            refit_row_geometry(&ui, &mut app.borrow_mut());
+            let mut p = picker.borrow_mut();
             let a = app.borrow();
             a.ui_db.set_meta("font_family_name", &p.all[nf].id);
             a.ui_db.set_meta("font_family_index", &nf.to_string());
@@ -2197,6 +2901,37 @@ fn main() -> Result<(), slint::PlatformError> {
     {
         let app = app.clone();
         let ui_weak = ui.as_weak();
+        ui.on_shot_drag_start(move |i| {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let mut a = app.borrow_mut();
+            begin_project_drag(&ui, &mut a, i.max(0) as usize);
+        });
+    }
+
+    {
+        let app = app.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_shot_drag_move(move |i, delta, step| {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let mut a = app.borrow_mut();
+            project_drag_move(&ui, &mut a, i.max(0) as usize, delta, step);
+        });
+    }
+
+    {
+        let app = app.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_shot_drag_end(move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let mut a = app.borrow_mut();
+            end_project_drag(&ui, &mut a);
+            flush_log(&ui, &mut a);
+        });
+    }
+
+    {
+        let app = app.clone();
+        let ui_weak = ui.as_weak();
         ui.on_toggle_node(move |i| {
             let Some(ui) = ui_weak.upgrade() else { return };
             let mut a = app.borrow_mut();
@@ -2289,11 +3024,37 @@ fn main() -> Result<(), slint::PlatformError> {
     {
         let app = app.clone();
         let ui_weak = ui.as_weak();
+        // 执行区「分组」开关：只切标题行，不动队列顺序，所以不需要重排或下发给引擎
+        ui.on_toggle_queue_group(move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let mut a = app.borrow_mut();
+            let on = !a.queue_grouped;
+            a.queue_grouped = on;
+            ui.set_queue_grouped(on);
+            a.ui_db.set_meta("queue_group", if on { "1" } else { "0" });
+            // 分组标题要占 23px，行几何跟着变——不重建的话卡片会压住标题行
+            rebuild_queue(&ui, &a);
+        });
+    }
+
+    {
+        let app = app.clone();
+        let ui_weak = ui.as_weak();
         ui.on_start_all(move || {
             let Some(ui) = ui_weak.upgrade() else { return };
             let mut a = app.borrow_mut();
             // 改了帧范围又直接点「开始」：先把草稿提交，再下发 Start
             flush_draft(&ui, &mut a);
+            // 本机不出力、远端也没人：这一下点下去什么都不会发生，先说清楚
+            if !a.join_pool && !a.back.is_client() && !a.workers.iter().any(|w| w.online) {
+                push_log(
+                    &mut a,
+                    format!(
+                        "{}  本机未加入渲染队列，也没有其他机器在线：任务会停在排队",
+                        pyproc::now_hms()
+                    ),
+                );
+            }
             flush_log(&ui, &mut a);
             a.back.send(Cmd::Start);
         });
@@ -2404,6 +3165,37 @@ fn main() -> Result<(), slint::PlatformError> {
     {
         let app = app.clone();
         let ui_weak = ui.as_weak();
+        ui.on_task_drag_start(move |id| {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let mut a = app.borrow_mut();
+            begin_task_drag(&ui, &mut a, id.as_str());
+        });
+    }
+
+    {
+        let app = app.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_task_drag_move(move |i, delta, step| {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let mut a = app.borrow_mut();
+            task_drag_move(&ui, &mut a, i.max(0) as usize, delta, step);
+        });
+    }
+
+    {
+        let app = app.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_task_drag_end(move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let mut a = app.borrow_mut();
+            end_task_drag(&ui, &mut a);
+            flush_log(&ui, &mut a);
+        });
+    }
+
+    {
+        let app = app.clone();
+        let ui_weak = ui.as_weak();
         ui.on_task_up(move |id| {
             let Some(ui) = ui_weak.upgrade() else { return };
             let mut a = app.borrow_mut();
@@ -2470,7 +3262,7 @@ fn main() -> Result<(), slint::PlatformError> {
                         path.display()
                     ),
                 );
-                rebuild_shots(&ui, &a);
+                rebuild_shots(&ui, &mut a);
                 flush_log(&ui, &mut a);
             }
         });
@@ -2619,7 +3411,8 @@ fn main() -> Result<(), slint::PlatformError> {
                 .unwrap_or(p.current);
             p.current = real;
             apply_fonts(&ui, &p.all, real, si);
-            let a = app.borrow();
+            let mut a = app.borrow_mut();
+            refit_row_geometry(&ui, &mut a);
             a.ui_db.set_meta("font_family_name", &p.all[real].id);
             a.ui_db.set_meta("font_family_index", &real.to_string());
             a.ui_db.set_meta("font_size_index", &si.to_string());
@@ -2758,6 +3551,19 @@ fn main() -> Result<(), slint::PlatformError> {
                                 .map(|v| (v.id.clone(), JobStatus::parse(&v.status)))
                                 .collect();
                             a.views = views;
+                            // 拖动排序中队列条数变了（任务被撤 / 完成被清掉）：卡片组件会被
+                            // 整体重建，按住的那只手再也等不到 up 事件。这里主动收尾，
+                            // 否则那张卡会一直停在「抬起」状态、后面也拖不动
+                            if let Some(d) = a.task_drag.as_ref() {
+                                let gone = !a.views.iter().any(|v| v.id == d.id);
+                                // 拖动期间顺序是冻结的，所以 from 那一格应该还是这张任务。
+                                // 不是了说明对端重排过（操作端），落位下标全失效，收尾
+                                let moved = a.views.get(d.from).map(|v| v.id != d.id).unwrap_or(true);
+                                if gone || moved || a.views.len() != d.total {
+                                    a.task_drag = None;
+                                    finish_drag_ui(&ui);
+                                }
+                            }
                             // 操作端：把服务端那份规范写法回填到「帧范围」，
                             // 否则节点表显示的是本地默认范围，和实际在跑的对不上
                             if a.back.is_client() {
@@ -2843,7 +3649,7 @@ fn main() -> Result<(), slint::PlatformError> {
                                 let p = a.projects[i].clone();
                                 let _ = a.ui_db.save_project(&p);
                             }
-                            rebuild_shots(&ui, &a);
+                            rebuild_shots(&ui, &mut a);
                             rebuild_nodes(&ui, &mut a);
                             if a.autorun && a.projects.iter().all(|p| !p.loading) {
                                 a.autorun = false;
@@ -2939,9 +3745,70 @@ fn main() -> Result<(), slint::PlatformError> {
                         }
                         "toggle-multi" => ui.invoke_toggle_multi(),
                         "toggle-devices" => ui.invoke_toggle_devices(),
+                        // 界面回归用：把第 i 行直接标成「被拖动」，快照才能截到抬起样式
+                        // （只改界面属性 drag-shot，不动工程顺序，所以截完就能退出）
+                        "drag-lift" => {
+                            let i = parts.next().and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
+                            ui.set_drag_shot(i);
+                        }
+                        // 左栏工程卡拖动回归：走真实链路摆出「拖到第 to 行、还没松手」
+                        // 那一刻，用来截幽灵层 / 让位 / 空位（不用真鼠标）。
+                        // 第三段是小数位移，用来截「卡片正好压在两张卡中间」那一帧
+                        "shot-drag" => {
+                            let from = parts.next().and_then(|s| s.parse::<i32>().ok()).unwrap_or(0).max(0);
+                            let to = parts.next().and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
+                            let frac = parts.next().and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0);
+                            ui.invoke_shot_drag_start(from);
+                            // 起点 y 由 begin_project_drag 从行数据里读，这里只需要喂位移
+                            let step = ui.get_shot_row_h() + 2.0;
+                            let dy = ((to - from) as f32 + frac) * step;
+                            ui.invoke_shot_drag_move(from, dy, step);
+                            eprintln!(
+                                "shot-drag: row_h={} home_y={} dy={} gap_y={}",
+                                ui.get_shot_row_h(),
+                                ui.get_shot_drag_home_y(),
+                                dy,
+                                ui.get_shot_gap_y()
+                            );
+                        }
+                        // 同上，但走完「松手」：验落位与落库
+                        "shot-drop" => {
+                            let from = parts.next().and_then(|s| s.parse::<i32>().ok()).unwrap_or(0).max(0);
+                            let to = parts.next().and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
+                            let frac = parts.next().and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0);
+                            ui.invoke_shot_drag_start(from);
+                            let step = ui.get_shot_row_h() + 2.0;
+                            let dy = ((to - from) as f32 + frac) * step;
+                            ui.invoke_shot_drag_move(from, dy, step);
+                            ui.invoke_shot_drag_end();
+                        }
                         // 本机加入/退出渲染队列。属性置灰时回调本身会挡掉，
                         // 所以这条只在「开了多机」的实例上有效果
                         "toggle-join-pool" => ui.invoke_toggle_join_pool(),
+                        // 拖动回归：直接摆出「拖到第 to 行、还没松手」那一刻，
+                        // 用来截幽灵层 / 让位 / 空位三件套（不用真的抓鼠标）
+                        "drag-ghost" => {
+                            let from = parts.next().and_then(|s| s.parse::<i32>().ok()).unwrap_or(0).max(0) as usize;
+                            let to = parts.next().and_then(|s| s.parse::<i32>().ok()).unwrap_or(1).max(0);
+                            // 第三段是小数位移，用来截「卡片正好压在两张卡中间」那一帧
+                            let frac = parts.next().and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0);
+                            debug_drag_to(&ui, from, to, frac, false);
+                        }
+                        // 同上，但走完整一次「按下 → 挪 → 松手」，用来验落位与重排
+                        "drag-drop" => {
+                            let from = parts.next().and_then(|s| s.parse::<i32>().ok()).unwrap_or(0).max(0) as usize;
+                            let to = parts.next().and_then(|s| s.parse::<i32>().ok()).unwrap_or(1).max(0);
+                            let frac = parts.next().and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0);
+                            debug_drag_to(&ui, from, to, frac, true);
+                        }
+                        // 同上，但先打开「分组」开关：用来验标题行让位时跟不跟着卡走
+                        "group-drag" => {
+                            ui.invoke_toggle_queue_group();
+                            let from = parts.next().and_then(|s| s.parse::<i32>().ok()).unwrap_or(0).max(0) as usize;
+                            let to = parts.next().and_then(|s| s.parse::<i32>().ok()).unwrap_or(1).max(0);
+                            let frac = parts.next().and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0);
+                            debug_drag_to(&ui, from, to, frac, false);
+                        }
                         other => eprintln!("未知的调试回调: {other}"),
                     }
                 }
@@ -3218,5 +4085,316 @@ mod win_size_tests {
         // 「下限 > 上限」而 panic
         let (w, h) = clamp_win_size(1600.0, 820.0, 800.0, 600.0);
         assert!(w >= 320.0 && h >= 240.0, "{w}x{h} 不该小于硬下限");
+    }
+}
+
+#[cfg(test)]
+mod project_order_tests {
+    use super::*;
+
+    fn proj(key: &str) -> Project {
+        Project {
+            key: key.into(),
+            hip: PathBuf::from(format!("{key}.hip")),
+            shot: key.into(),
+            houdini: "20.5.684".into(),
+            hython: PathBuf::from("hython.exe"),
+            auto_version: None,
+            pinned: false,
+            nodes: Vec::new(),
+            global: (1, 100),
+            loading: false,
+            error: None,
+        }
+    }
+
+    fn job(id: &str, key: &str) -> JobSpec {
+        JobSpec {
+            id: id.into(),
+            owner: String::new(),
+            project_key: key.into(),
+            hip: PathBuf::from("a.hip"),
+            hython: PathBuf::from("hython.exe"),
+            houdini: "20.5.684".into(),
+            shot: key.into(),
+            node_path: id.into(),
+            node_type: String::new(),
+            category: Category::Render,
+            output: String::new(),
+            frames: FrameSet::span(1, 10),
+            sequential: false,
+        }
+    }
+
+    #[test]
+    fn saved_order_reorders_projects_and_appends_new_ones() {
+        let order = vec!["c".to_string(), "a".to_string()];
+        let mut projects = vec![proj("a"), proj("b"), proj("c")];
+        sort_projects_by_order(&order, &mut projects);
+        let keys: Vec<&str> = projects.iter().map(|p| p.key.as_str()).collect();
+        assert_eq!(keys, vec!["c", "a", "b"], "没记过的 b 应排到末尾");
+    }
+
+    #[test]
+    fn stale_keys_in_saved_order_are_ignored() {
+        let order = vec!["gone".to_string(), "b".to_string()];
+        let mut projects = vec![proj("a"), proj("b")];
+        sort_projects_by_order(&order, &mut projects);
+        let keys: Vec<&str> = projects.iter().map(|p| p.key.as_str()).collect();
+        assert_eq!(keys, vec!["b", "a"]);
+    }
+
+    #[test]
+    fn jobs_follow_project_order_but_keep_within_project_order() {
+        let projects = vec![proj("b"), proj("a")];
+        let mut jobs = vec![
+            job("a1", "a"),
+            job("b1", "b"),
+            job("a2", "a"),
+            job("b2", "b"),
+        ];
+        sort_jobs_by_project_order(&projects, &mut jobs);
+        let ids: Vec<&str> = jobs.iter().map(|j| j.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["b1", "b2", "a1", "a2"],
+            "b 工程在前；同工程内保持提交先后"
+        );
+    }
+
+    #[test]
+    fn drag_moves_one_slot_per_row_height() {
+        // 行高 50px：拖不到半行不动，跨过半行落一格，跨过一行半落两格
+        assert_eq!(drag_target(2, (10.0f32 / 50.0).round() as i32, 5), 2);
+        assert_eq!(drag_target(2, (-30.0f32 / 50.0).round() as i32, 5), 1);
+        assert_eq!(drag_target(2, (-80.0f32 / 50.0).round() as i32, 5), 0);
+        assert_eq!(drag_target(0, (140.0f32 / 50.0).round() as i32, 5), 3);
+    }
+
+    #[test]
+    fn drag_target_is_clamped_to_both_ends() {
+        // 一直往上拖 / 往下拖都不该越界，也不能因为负数转 usize 变成天文数字
+        assert_eq!(drag_target(0, -5, 4), 0);
+        assert_eq!(drag_target(3, 9, 4), 3);
+        assert_eq!(drag_target(0, 0, 0), 0);
+    }
+
+    #[test]
+    fn move_project_to_shifts_the_elements_in_between() {
+        let mut projects = vec![proj("a"), proj("b"), proj("c"), proj("d")];
+        // 把 a 拖到第 3 位：b/c 各上移一格，d 不动
+        move_project_to(&mut projects, 0, 2);
+        let keys: Vec<&str> = projects.iter().map(|p| p.key.as_str()).collect();
+        assert_eq!(keys, vec!["b", "c", "a", "d"]);
+
+        // 再拖回最前
+        move_project_to(&mut projects, 2, 0);
+        let keys: Vec<&str> = projects.iter().map(|p| p.key.as_str()).collect();
+        assert_eq!(keys, vec!["a", "b", "c", "d"]);
+    }
+
+    #[test]
+    fn move_project_to_ignores_out_of_range_and_noop() {
+        let mut projects = vec![proj("a"), proj("b")];
+        move_project_to(&mut projects, 0, 0);
+        move_project_to(&mut projects, 5, 0);
+        move_project_to(&mut projects, 0, 5);
+        let keys: Vec<&str> = projects.iter().map(|p| p.key.as_str()).collect();
+        assert_eq!(keys, vec!["a", "b"]);
+    }
+
+    #[test]
+    fn move_item_to_puts_a_job_at_any_slot() {
+        // 执行区拖动排序走的就是这条：把第 2 条挪到第 4 条的位置，中间的顺次前移
+        let mut ids = vec!["a", "b", "c", "d"];
+        move_item_to(&mut ids, 1, 3);
+        assert_eq!(ids, vec!["a", "c", "d", "b"]);
+        // 再拖回最前
+        move_item_to(&mut ids, 3, 0);
+        assert_eq!(ids, vec!["b", "a", "c", "d"]);
+    }
+
+    /// 一张卡 58px 高，五条：拖动落位按格算
+    const STEP: f32 = 58.0;
+
+    #[test]
+    fn drag_slot_keeps_the_slot_inside_the_dead_zone() {
+        // 从第 2 行起拖，位移不到 0.62 格就不换位——这是防抖的核心：
+        // 鼠标停在中线附近手抖 1~2px，落点不该来回跳
+        for px in [-35.0, -20.0, -5.0, 0.0, 5.0, 20.0, 35.0] {
+            assert_eq!(drag_slot(px, STEP, 2, 2, 5), 2, "位移 {px}px 不该换位");
+        }
+    }
+
+    #[test]
+    fn drag_slot_advances_once_past_the_hysteresis() {
+        assert_eq!(drag_slot(37.0, STEP, 2, 2, 5), 3, "过 0.62 格要前进");
+        assert_eq!(drag_slot(-37.0, STEP, 2, 2, 5), 1, "过 -0.62 格要后退");
+        // 已经在第 3 行时，退回第 2 行同样要过 0.62 格，不然会贴着边界抖
+        assert_eq!(drag_slot(30.0, STEP, 2, 3, 5), 3);
+        assert_eq!(drag_slot(-30.0, STEP, 2, 3, 5), 2);
+    }
+
+    #[test]
+    fn drag_slot_catches_up_when_flung_far() {
+        // 一甩手跨多格：循环要一路收敛，不能一次只挪一行
+        assert_eq!(drag_slot(58.0 * 3.0, STEP, 0, 0, 10), 3);
+        assert_eq!(drag_slot(-58.0 * 4.0, STEP, 8, 8, 10), 4);
+        // 越过两端就停在端点
+        assert_eq!(drag_slot(58.0 * 40.0, STEP, 0, 0, 5), 4);
+        assert_eq!(drag_slot(-58.0 * 40.0, STEP, 4, 4, 5), 0);
+    }
+
+    #[test]
+    fn drag_slot_rejects_garbage_measurements() {
+        // 行高没量出来（0 / NaN）时宁可不动，也不要算出个莫名其妙的落点
+        assert_eq!(drag_slot(100.0, 0.0, 1, 1, 5), 1);
+        assert_eq!(drag_slot(f32::NAN, STEP, 1, 1, 5), 1);
+        assert_eq!(drag_slot(100.0, STEP, 0, 0, 0), 0);
+    }
+
+    #[test]
+    fn clamp_to_group_keeps_jobs_inside_their_own_project() {
+        // 两组：0-1 属于工程 a，2-4 属于工程 b
+        let gids = vec![0, 0, 1, 1, 1];
+        // 第 0 行往下一路拖，最多到第 1 行（不许插进 b 那段）
+        assert_eq!(clamp_to_group(&gids, 0, 4), 1);
+        // 第 3 行往上拖，最多到第 2 行
+        assert_eq!(clamp_to_group(&gids, 3, 0), 2);
+        // 组内怎么拖都不动
+        assert_eq!(clamp_to_group(&gids, 4, 2), 2);
+        // 空表 / 下标越界不 panic
+        assert_eq!(clamp_to_group(&[], 0, 3), 3);
+        assert_eq!(clamp_to_group(&gids, 99, 1), 1);
+    }
+
+    #[test]
+    fn group_ids_marks_each_contiguous_run() {
+        let ids = group_ids(&["a", "a", "b", "b", "c"]);
+        assert_eq!(ids, vec![0, 0, 1, 1, 2]);
+        // 同一个工程被拆成不连续的两段：仍然是两组（分组标题行也是这么画的）
+        assert_eq!(group_ids(&["a", "b", "a"]), vec![0, 1, 2]);
+        assert!(group_ids(&[]).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod hip_tag_tests {
+    use super::*;
+
+    #[test]
+    fn slot_is_stable_and_in_range() {
+        let keys = [
+            "devtest/sh010/sh010_efx.hip",
+            "Y:\\2026\\ZhuiGuang\\b30\\b30365\\efx\\task\\houdini\\hip\\b30365.efx.water_mutual_fromLCA.v007.hip",
+            "Y:\\2026\\ZhuiGuang\\b30\\b30365\\efx\\task\\houdini\\hip\\b30365.efx.sim_water.v012.hip",
+        ];
+        for k in keys {
+            let s = hip_slot(k);
+            assert!((0..HIP_SLOTS as i32).contains(&s), "{k} 取到越界色槽 {s}");
+            // 同一工程每次算出来必须一样：颜色跟着 hip 走，不跟着列表位置走
+            assert_eq!(s, hip_slot(k), "同一个 hip 的色槽不稳定");
+        }
+    }
+
+    #[test]
+    fn palette_branch_count_matches_slots() {
+        // app.slint 的 Hip.tone() 是「暗色 6 个分支 + 浅色 6 个分支」。
+        // 只改 Rust 的 HIP_SLOTS 而忘了改调色板时，多出来的槽会静默落到末尾的默认色，
+        // 表现为「几个 hip 颜色一样」，界面上看不出来是 bug。
+        let src = include_str!("../ui/app.slint");
+        let start = src.find("global Hip").expect("app.slint 里找不到 Hip 调色板");
+        let rest = &src[start..];
+        let end = rest.find("\n}\n").expect("Hip 调色板没有闭合");
+        let body = &rest[..end];
+        let colors = body.matches('#').count();
+        assert_eq!(
+            colors as u64,
+            HIP_SLOTS * 2,
+            "调色板色值数量 {colors} 与 HIP_SLOTS({HIP_SLOTS})*2 对不上"
+        );
+    }
+
+    #[test]
+    fn group_split_marks_only_adjacent_same_key() {
+        let keys = ["a", "a", "b", "a", "c", "c", "c"];
+        let got = group_split(&keys);
+        assert_eq!(
+            got,
+            vec![
+                (true, 2),
+                (false, 0),
+                (true, 1),
+                // 被手动移开的同工程任务不再算一组：显示顺序就是执行顺序
+                (true, 1),
+                (true, 3),
+                (false, 0),
+                (false, 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn group_split_of_empty_queue_is_empty() {
+        assert!(group_split(&[]).is_empty());
+    }
+
+    /// 行几何：分组标题的高度算在下一张卡头上，卡片之间留 5px
+    #[test]
+    fn queue_geom_stacks_headers_above_their_cards() {
+        let (ys, total) = queue_geom(&[true, false, true], 50.0, true);
+        assert_eq!(ys, vec![23.0, 78.0, 156.0]);
+        // 最后一行往下再加一行高，末尾不留间隙
+        assert_eq!(total, 206.0);
+    }
+
+    #[test]
+    fn queue_geom_without_grouping_or_rows() {
+        // 分组关掉时 group_first 一律不算钱，行与行只差行高 + 间隙
+        let (ys, total) = queue_geom(&[true, true], 50.0, false);
+        assert_eq!(ys, vec![0.0, 55.0]);
+        assert_eq!(total, 105.0);
+        // 空队列不能算出负数高度（界面按这个数给画布定高）
+        let (ys, total) = queue_geom(&[], 50.0, true);
+        assert!(ys.is_empty());
+        assert_eq!(total, 0.0);
+    }
+
+    /// 工程列表没有分组标题，行与行只差「行高 + 2px 间隙」
+    #[test]
+    fn shot_geom_stacks_rows_without_headers() {
+        let (ys, total) = shot_geom(3, 54.0);
+        assert_eq!(ys, vec![0.0, 56.0, 112.0]);
+        // 末行往下只加一行高，末尾不留间隙
+        assert_eq!(total, 166.0);
+        let (ys, total) = shot_geom(0, 54.0);
+        assert!(ys.is_empty());
+        assert_eq!(total, 0.0);
+    }
+
+    /// 工程卡三行文字：小字号不许把卡压扁，大字号要跟着长高（否则正文被裁）
+    #[test]
+    fn shot_row_h_holds_three_text_lines() {
+        assert_eq!(shot_row_h(1.0), 54.0);
+        assert!((shot_row_h(1.45) - 74.7).abs() < 0.01);
+        // 再小的字号也不低于底线
+        assert_eq!(shot_row_h(0.5), SHOT_H_MIN);
+    }
+
+    /// 行高下限 50：小字号不许把卡片压扁，大字号按倍率长高
+    #[test]
+    fn queue_row_h_follows_font_scale_with_a_floor() {
+        assert_eq!(queue_row_h(1.0), 50.0);
+        // 默认 1.15 档 51.75px：和改版前卡片实际高度几乎一致
+        assert!((queue_row_h(1.15) - 51.75).abs() < 0.01);
+        assert!((queue_row_h(1.45) - 65.25).abs() < 0.01);
+    }
+
+    #[test]
+    fn hip_label_comes_from_job_id_key() {
+        let id = "Y:\\x\\b30365.efx.sim_water.v012.hip::/out/mantra1@WORKSTATION";
+        assert_eq!(hip_label_of(id, "hip"), "b30365.efx.sim_water.v012");
+        // 取不到 key 时退回 shot，不能显示空标题
+        assert_eq!(hip_label_of("::/out/mantra1@WS", "sh010"), "sh010");
     }
 }

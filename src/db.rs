@@ -184,7 +184,10 @@ impl Db {
         if let Ok(rows) = rows {
             for row in rows.flatten() {
                 let (key, hip, shot, houdini, hython, nodes_json, gstart, gend, pinned) = row;
-                let nodes: Vec<NodeInfo> = serde_json::from_str(&nodes_json).unwrap_or_default();
+                let mut nodes: Vec<NodeInfo> =
+                    serde_json::from_str(&nodes_json).unwrap_or_default();
+                // 老库是按字典序存的（0,1,10,2），读回来统一成自然序
+                crate::model::sort_nodes(&mut nodes);
                 let hip = PathBuf::from(hip);
                 if !hip.exists() {
                     continue;
