@@ -82,13 +82,22 @@ class Node:
             setFrame(frame_range[0])
         out = self._parms.get("sopoutput") or self._parms.get("filename") \
             or self._parms.get("vm_picture") or self._parms.get("picture")
-        if out:
+        # 默认写出 >1KB 的内容（真实缓存的量级）；回归时可用环境变量模拟：
+        # HRQ_FAKE_EMPTY=1  写几十字节的极小文件（空缓存）
+        # HRQ_FAKE_ZERO=1   写 0 字节文件
+        # HRQ_FAKE_NOFILE=1 完全不写文件（render 不抛异常但静默没落盘）
+        payload = b"fake" * 512
+        if os.environ.get("HRQ_FAKE_EMPTY") == "1":
+            payload = b"e" * 64
+        elif os.environ.get("HRQ_FAKE_ZERO") == "1":
+            payload = b""
+        if out and os.environ.get("HRQ_FAKE_NOFILE") != "1":
             path = expandString(out)
             d = os.path.dirname(path)
             if d:
                 os.makedirs(d, exist_ok=True)
             with open(path, "wb") as f:
-                f.write(b"fake")
+                f.write(payload)
         # 单帧耗时可用环境变量放大：联调「主控重启后接管」这类时序场景时，
         # 默认 80ms 的假渲染跑得太快，块还没跑完主控就重启好了，测不到接管
         time.sleep(float(os.environ.get("HRQ_FAKE_FRAME_SEC", "0.08")))

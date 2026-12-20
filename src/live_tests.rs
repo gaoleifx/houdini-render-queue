@@ -40,6 +40,21 @@ fn fake_hython() -> Option<PathBuf> {
     p.exists().then_some(p)
 }
 
+/// 让假 hython 写极小文件（模拟空缓存）的包装脚本。
+/// 只改子进程环境，不污染并行跑着的其他用例。
+fn empty_cache_hython() -> Option<PathBuf> {
+    let hy = fake_hython()?;
+    let dir = std::env::temp_dir().join("hrq-live").join("empty-hython");
+    std::fs::create_dir_all(&dir).ok()?;
+    let bat = dir.join("hython_empty.bat");
+    let body = format!(
+        "@echo off\r\nset \"HRQ_FAKE_EMPTY=1\"\r\nset \"HRQ_FAKE_FRAME_SEC=0.01\"\r\ncall \"{}\" %*\r\n",
+        hy.display()
+    );
+    std::fs::write(&bat, body).ok()?;
+    Some(bat)
+}
+
 fn spawn_worker(
     exe: &Path,
     hy: &Path,
@@ -953,8 +968,25 @@ fn live_client_cannot_touch_others_jobs() {
     let (ok, _) = b.remove(vec!["k::6201@PC-A".into()]);
     assert!(!ok, "B 竟然能移除 A 的任务");
 
-    // 任务还在，状态没被改动
-    let views = pump_to_snap(&erx, &hub, 1, Duration::from_secs(5));
+    // 任务还在，状态没被改动。
+    // 这里不能等「下一条队列快照」：被拒的取消/移除本来就不改队列，引擎没有
+    // 新事件可推；并行跑测试时偶尔一条都等不到，pump_to_snap 会返回空列表。
+    // 拿提交后那份快照当基线，期间真要是来了空队列快照也算抓现行。
+    let mut views = views;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        match erx.recv_timeout(Duration::from_millis(150)) {
+            Ok(Event::Queue(v)) => {
+                hub.push_snapshot(&v, false);
+                views = v;
+                if views.is_empty() {
+                    break;
+                }
+            }
+            Ok(_) => {}
+            Err(_) => {}
+        }
+    }
     assert_eq!(views.len(), 1, "任务被 B 弄没了：{:?}", ids_of(&views));
     assert_ne!(views[0].status, JobStatus::Canceled.label());
 
@@ -1404,4 +1436,79 @@ fn live_local_worker_wrong_token_does_not_kill_caller() {
         "口令不对的机器不该出现在设备列表里"
     );
     hub.stop();
+}
+
+// ===================== 空缓存必须判失败 =====================
+//
+// render.py 在全部帧都发过 ##DONE 之后才报「空缓存」失败：
+// 本地 WResult::Fail / 远端 DoneKind::Fail 若只把状态放回 Queued，
+// 调度段的「Queued + all_done → Success」会立刻把它洗成成功，重试也没帧可跑。
+// 这两个用例锁住「必须 Failed，且不能显示成功」。
+
+#[test]
+fn live_engine_empty_cache_local_fails_not_success() {
+    let Some(hy) = empty_cache_hython() else {
+        return;
+    };
+    let dir = std::env::temp_dir()
+        .join("hrq-live")
+        .join("empty-cache-local")
+        .join("appdata");
+    let _ = std::fs::remove_dir_all(&dir);
+    let db = Db::open_at(&dir.join("state.db")).unwrap();
+    let (etx, erx) = std::sync::mpsc::channel::<Event>();
+    let eng = Engine::spawn(etx, db);
+    let hip = fake_hip("empty-cache-local");
+    let frames = FrameSet::parse("9961-9962").unwrap();
+    eng.send(Cmd::SetJobs(vec![job("k::5999", &hip, &hy, frames)]));
+    eng.send(Cmd::Start);
+
+    let (views, logs) = pump_until(&erx, JobStatus::Failed, Duration::from_secs(60));
+    let j = views.first().expect("队列空了");
+    assert_eq!(
+        j.status,
+        JobStatus::Failed.label(),
+        "空缓存被报成功（status={}, progress={}）：\n{}",
+        j.status,
+        j.progress,
+        logs.join("\n")
+    );
+    assert!(
+        j.message.contains("缓存内容是空的"),
+        "失败原因没透出来：{:?}",
+        j.message
+    );
+    eng.send(Cmd::Shutdown);
+}
+
+#[test]
+fn live_engine_empty_cache_remote_fails_not_success() {
+    let (Some(exe), Some(_hy)) = (worker_exe(), fake_hython()) else {
+        return;
+    };
+    let Some(bad) = empty_cache_hython() else {
+        return;
+    };
+    let hip = fake_hip("empty-cache-remote");
+    let (eng, erx, _hub, _w) = rig("empty-cache-remote", 17952, &exe, &bad);
+    let frames = FrameSet::parse("9971-9972").unwrap();
+    eng.send(Cmd::SetJobs(vec![job("k::6000", &hip, &bad, frames)]));
+    eng.send(Cmd::Start);
+
+    let (views, logs) = pump_until(&erx, JobStatus::Failed, Duration::from_secs(90));
+    let j = views.first().expect("队列空了");
+    assert_eq!(
+        j.status,
+        JobStatus::Failed.label(),
+        "远端空缓存被报成功（status={}, progress={}）：\n{}",
+        j.status,
+        j.progress,
+        logs.join("\n")
+    );
+    assert!(
+        j.message.contains("缓存内容是空的"),
+        "失败原因没透出来：{:?}",
+        j.message
+    );
+    eng.send(Cmd::Shutdown);
 }

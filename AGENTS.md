@@ -53,7 +53,7 @@ src/fonts.rs      约 150 行，枚举本机系统字体（fontdb），给字体
 
 ui/app.slint     1369 行，全部界面：顶栏 / 三栏（工程、节点、队列）/ 日志列 / 底部状态栏
 python/analyze.py 255 行，在 hython 里枚举输出节点 → JSON
-python/render.py  266 行，在 hython 里按帧渲染 → `##` 标记行
+python/render.py  370 行，在 hython 里按帧渲染 + 缓存输出校验 → `##` 标记行
 
 devtest/         不装 Houdini 也能跑的回归环境（假 hou 模块 + 假 hip + 探针脚本）
 tools/           图标生成与校验脚本（PIL + ctypes）
@@ -244,12 +244,12 @@ worker 侧两个坑：
 | `##BOOT` | 进程起来了 | 忽略 |
 | `##READY` | 工程加载完、节点已定位 | 解除 300s 启动超时 |
 | `##FRAME f` | 开始跑第 f 帧 | 忽略（进度靠 DONE 累加） |
-| `##DONE f` | 第 f 帧完成 | 记库、回推进度、写日志 |
+| `##DONE f` | 第 f 帧完成（缓存类节点已校验输出文件存在且非 0 字节） | 记库、回推进度、写日志 |
 | `##NOTE …` | 提示（如自动关掉了 Load From Disk） | 写日志，不带 `##` 前缀 |
 | `##PREFLIGHT …` | 预检失败（目录不可写 / 磁盘 <500MB） | 任务失败但不重试 |
-| `##FAIL …` | 致命错误 | 失败，按 retries 重试 |
+| `##FAIL …` | 致命错误（含输出缺失 / 0 字节 / 全帧 <1KB 空缓存） | 失败，按 retries 重试；帧已全齐也会先清完成帧 |
 | `##CANCELED` | 收到取消 | 状态「取消」 |
-| `##FINISH` | 全部完成 | 成功 |
+| `##FINISH` | 全部完成 | 成功必要条件：退出码 0 且收到它才算成功 |
 
 退出码：`0` 成功 / `2` 预检失败 / `3` 渲染失败 / `4` 被取消。
 
@@ -386,7 +386,7 @@ python devtest/client_probe.py --master 127.0.0.1:7878 --token TEST01 --host PC-
 1. **别杀用户正在跑的实例**：`taskkill /IM houdini-render-queue.exe` 会连用户自己的队列一起杀。只按 PID 精确结束。
 2. **只拷 `state.db` 不拷 `-wal`** 会读到旧数据；还原时先删 `state.db-wal` / `-shm` 再拷。
 3. **File Cache 的 Load From Disk 必须关**：`filecache::2.0` 开着它时 cook 出来的是「去磁盘读缓存」，新目录没文件 → 空几何，代理 ROP 再把空的 902 字节 bgeo 写回同一路径，整段缓存自我污染。`render.py` 的 `disable_loadfromdisk()` 就是干这个的，别当成多余代码删掉。
-4. **空缓存要报失败**：所有帧输出都 <1KB 时 `##FAIL`，不能静默报完成。
+4. **空缓存 / 缺输出必须报失败**（2026.3.22）：缓存类节点（SOP 缓存、`CACHE_TYPES`、缓存扩展名）每帧渲染后校验输出文件存在且非 0 字节，通过才发 `##DONE`；缺失 / 0 字节直接 `##FAIL`。全帧输出都 <1KB 也判空缓存失败（单帧也查，覆盖所有缓存节点，不只 proxy）。应急关闭开关是 `HRQ_SKIP_OUTPUT_VERIFY=1`。Rust 侧 `##FINISH` 是成功必要条件；且 Fail 时若 `all_done()` 必须先清完成帧（本地 `WResult::Fail` 与远端 `DoneKind::Fail|Preflight` 两处），否则调度段的 `Queued + all_done → Success` 会把失败洗成成功、重试也没帧可跑。假 hou 默认写 2KB，`HRQ_FAKE_EMPTY` / `HRQ_FAKE_ZERO` / `HRQ_FAKE_NOFILE` 模拟异常，`devtest/probe_output_verify.py` 直接回归。
 5. **SOP 缓存节点没有 `render()`**：要临时建一个 `/out` 下的 `geometry` ROP 当代理，帧号从展开路径还原成 `$F4` 模板。
 6. **`hou.setUpdateMode(Manual)` 下 `node.geometry()` 不触发 cook**，探针会得到 0 点。探上游用 AutoUpdate。
 7. **`HOME` 指到用户主目录 = 所有 package 静默失效**（这是「解析失败」最常见的原因）。hython 拿 `HOME` 当 Houdini 家目录：`HOME=C:\Users\<name>` 时 pref dir 解析成 `C:\Users\<name>\houdini21.0`，`Documents\houdini21.0\packages` 一个都不加载，用到 `axiom_solver_core::3.3` 的 hip 直接 `Bad node type found`。GUI 的 `houdini.exe` 自己会把 `HOME` 改成 `%USERPROFILE%\Documents`，所以只有我们起的子进程会中招。现在 `pyproc::hidden()` 里的 `align_home_env()` 会在 `HOME == %USERPROFILE%` 且没显式 `HOUDINI_USER_PREF_DIR` 时把 `HOME` 摘掉，对齐 GUI 行为；**别删这段**。从 git bash 手动探生产 hip 仍要带 `HOUDINI_USER_PREF_DIR=C:/Users/Gaole/Documents/houdini21.0`（bash 的 `HOME=/c/Users/Gaole` 同样会踩）。排查手法：`hython -c "import hou;print(hou.getenv('HOUDINI_USER_PREF_DIR'))"` 看 pref dir 落在哪。

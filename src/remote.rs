@@ -2323,6 +2323,7 @@ fn exec_chunk(
     let mut done_frames = 0u32;
     let mut last_done: Option<Instant> = None;
     let mut result: Option<ChunkOut> = None;
+    let mut finish_seen = false;
     let mut cancel_at: Option<Instant> = None;
     let mut killed = false;
 
@@ -2357,6 +2358,7 @@ fn exec_chunk(
                     "PREFLIGHT" => result = Some(ChunkOut::end("preflight", arg, 2)),
                     "FAIL" => result = Some(ChunkOut::end("fail", arg, 3)),
                     "CANCELED" => result = Some(ChunkOut::end("canceled", "", 4)),
+                    "FINISH" => finish_seen = true,
                     _ => {}
                 }
             } else {
@@ -2367,10 +2369,15 @@ fn exec_chunk(
         let exited = match child.try_wait() {
             Ok(Some(st)) => {
                 if result.is_none() {
-                    result = Some(if st.success() {
-                        ChunkOut::end("ok", "", 0)
-                    } else {
+                    // 与本地 run_worker 一致：正常退出 0 还必须有 ##FINISH 才算成功
+                    result = Some(if !st.success() {
                         ChunkOut::fail(format!("hython 退出码 {:?}", st.code()))
+                    } else if !finish_seen {
+                        ChunkOut::fail(
+                            "hython 正常退出但没有 ##FINISH 标记（输出可能被截断）",
+                        )
+                    } else {
+                        ChunkOut::end("ok", "", 0)
                     });
                 }
                 true

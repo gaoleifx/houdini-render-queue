@@ -22,6 +22,7 @@ plan.json: {"frames": [1,2,3,10,11]}
 import sys
 import os
 import json
+import time
 import uuid
 import argparse
 
@@ -36,6 +37,18 @@ PATH_PARMS = [
 
 MIN_FREE_BYTES = 500 * 1024 * 1024  # 低于 500MB 拒绝开渲
 
+# 缓存类节点类型（与 analyze.py 的 CACHE_TYPES 对齐）：只有这类节点做
+# 「输出必须落盘、且不能全是极小文件」的强校验。
+CACHE_TYPES = {
+    "rop_geometry", "rop_alembic", "filecache", "filecache::2.0",
+    "rop_usd", "usd_rop", "rop_fbx", "rop_gltf", "rop_bgeo", "geometry",
+}
+CACHE_TYPE_PREFIXES = ("filecache", "rop_geometry", "rop_alembic")
+CACHE_EXTS = (".bgeo", ".bgeo.sc", ".geo", ".abc", ".usd", ".usdz",
+              ".fbx", ".gltf", ".glb")
+# 空的 bgeo.sc 约 900 字节；整段缓存全部低于这个大小等于什么都没缓存出来
+EMPTY_CACHE_BYTES = 1024
+
 
 def emit(tag, *rest):
     msg = tag + ((" " + " ".join(str(r) for r in rest)) if rest else "")
@@ -44,6 +57,11 @@ def emit(tag, *rest):
 
 def get_output_path(node, frame):
     import hou
+    try:
+        # 先切帧再求值：$F/$F4 这类变量由当前帧展开
+        hou.setFrame(frame)
+    except Exception:
+        pass
     for name in PATH_PARMS:
         p = node.parm(name)
         if p is None:
@@ -51,11 +69,13 @@ def get_output_path(node, frame):
         try:
             raw = p.eval()
         except Exception:
-            continue
+            try:
+                raw = p.evalAsString()
+            except Exception:
+                continue
         if not raw:
             continue
         try:
-            hou.setFrame(frame)
             expanded = hou.expandString(str(raw))
         except Exception:
             expanded = str(raw)
@@ -64,46 +84,107 @@ def get_output_path(node, frame):
     return None, None
 
 
-def preflight(node, fstart):
-    """返回 (ok, reason)。检查输出目录可写、磁盘剩余空间。"""
-    import hou
-    import shutil
-
-    pname, path = get_output_path(node, fstart)
-    if not path:
-        # 没有输出路径的节点（例如纯 USD 描述）跳过目录检查
-        return True, None
-
-    if "$" in path:
-        return False, "输出路径存在无法展开的变量: %s" % path
-
-    outdir = os.path.dirname(os.path.abspath(path))
-    if not outdir:
-        return True, None
-
+def is_cache_node(node):
+    """缓存类节点判定：与 analyze.py 的类型白名单对齐，SOP 层节点按缓存处理。"""
     try:
-        os.makedirs(outdir, exist_ok=True)
-    except Exception as e:
-        return False, "无法创建输出目录 %s (%s)" % (outdir, e)
-
-    # 探针文件名必须唯一：多台机器（或同一台机器的多个任务）同时预检同一个
-    # 输出目录时，固定名字会互相抢文件，后到的那台会误报「目录不可写」。
-    probe = os.path.join(
-        outdir, ".hrq_write_test_%s" % uuid.uuid4().hex[:12]
-    )
+        tname = node.type().name().lower()
+    except Exception:
+        tname = ""
+    if tname in CACHE_TYPES or tname.startswith(CACHE_TYPE_PREFIXES):
+        return True
     try:
-        with open(probe, "w") as f:
-            f.write("ok")
-        os.remove(probe)
-    except Exception as e:
-        return False, "输出目录不可写 %s (%s)" % (outdir, e)
-
-    try:
-        free = shutil.disk_usage(outdir).free
-        if free < MIN_FREE_BYTES:
-            return False, "磁盘空间不足: %s 剩余 %.1f GB" % (outdir, free / 1024 ** 3)
+        import hou
+        if isinstance(node, hou.SopNode):
+            return True
     except Exception:
         pass
+    return False
+
+
+def looks_like_cache_path(path):
+    low = (path or "").lower()
+    return any(low.endswith(ext) for ext in CACHE_EXTS)
+
+
+def verify_output_file(path, frame):
+    """校验该帧输出确实落盘。返回 (ok, msg, size)。
+
+    path 为空或目录型输出无法校验时返回 (True, None, None)。
+    缺失/0 字节直接判失败：以前 render() 不抛异常就当成功，静默没写盘也发 ##DONE。
+    """
+    if not path:
+        return True, None, None
+    if "$" in path:
+        return False, "帧 %d 输出路径存在未展开变量: %s" % (frame, path), None
+    try:
+        if os.path.isdir(path):
+            return True, None, None
+    except Exception:
+        pass
+    # 网络盘 / 后台刷盘可能有短暂延迟：缺失时轮询一会儿再判失败
+    try:
+        wait_s = float(os.environ.get("HRQ_OUTPUT_WAIT_SEC", "2.0"))
+    except Exception:
+        wait_s = 2.0
+    deadline = time.time() + max(0.0, wait_s)
+    while not os.path.exists(path):
+        if time.time() >= deadline:
+            return False, "帧 %d 未生成输出文件: %s" % (frame, path), None
+        time.sleep(0.1)
+    try:
+        size = os.path.getsize(path)
+    except Exception as e:
+        return False, "帧 %d 输出文件无法读取大小: %s (%s)" % (frame, path, e), None
+    if size <= 0:
+        return False, "帧 %d 输出文件为空(0 字节): %s" % (frame, path), 0
+    return True, None, size
+
+
+def preflight(node, frames):
+    """返回 (ok, reason)。遍历所有帧收集输出目录：查未展开变量、目录可写、磁盘空间。"""
+    import shutil
+
+    dirs = []
+    seen = set()
+    for f in frames:
+        _pname, path = get_output_path(node, f)
+        if not path:
+            continue
+        if "$" in path:
+            return False, "帧 %d 的输出路径存在无法展开的变量: %s" % (f, path)
+        outdir = os.path.dirname(os.path.abspath(path))
+        if not outdir or outdir in seen:
+            continue
+        seen.add(outdir)
+        dirs.append(outdir)
+        if len(dirs) >= 32:
+            break
+
+    for outdir in dirs:
+        try:
+            os.makedirs(outdir, exist_ok=True)
+        except Exception as e:
+            return False, "无法创建输出目录 %s (%s)" % (outdir, e)
+
+        # 探针文件名必须唯一：多台机器（或同一台机器的多个任务）同时预检同一个
+        # 输出目录时，固定名字会互相抢文件，后到的那台会误报「目录不可写」。
+        probe = os.path.join(
+            outdir, ".hrq_write_test_%s" % uuid.uuid4().hex[:12]
+        )
+        try:
+            with open(probe, "w") as fh:
+                fh.write("ok")
+            os.remove(probe)
+        except Exception as e:
+            return False, "输出目录不可写 %s (%s)" % (outdir, e)
+
+        try:
+            free = shutil.disk_usage(outdir).free
+            if free < MIN_FREE_BYTES:
+                return False, "磁盘空间不足: %s 剩余 %.1f GB" % (
+                    outdir, free / 1024 ** 3)
+        except Exception:
+            pass
 
     return True, None
 
@@ -171,7 +252,7 @@ def main():
 
     emit("##READY")
 
-    ok, reason = preflight(node, frames[0])
+    ok, reason = preflight(node, frames)
     if not ok:
         emit("##PREFLIGHT", reason)
         return 2
@@ -225,6 +306,14 @@ def main():
 
     canceled = False
     sizes = []
+    skip_verify = os.environ.get("HRQ_SKIP_OUTPUT_VERIFY") == "1"
+    cache_like = proxy is not None or is_cache_node(node)
+    if not cache_like:
+        _pname, first_out = get_output_path(node, frames[0])
+        cache_like = looks_like_cache_path(first_out)
+    target = proxy if proxy is not None else node
+    warned_no_path = False
+
     for f in frames:
         if args.cancel and os.path.exists(args.cancel):
             canceled = True
@@ -242,13 +331,22 @@ def main():
             traceback.print_exc()
             emit("##FAIL", "帧 %d 渲染失败: %s" % (f, e))
             return 3
-        if proxy is not None:
-            # 记下这一帧真实写出来的文件大小，用来兜住「写出一堆空几何」的情况
-            try:
-                outp = proxy.parm("sopoutput").evalAsString()
-                sizes.append(os.path.getsize(outp) if os.path.exists(outp) else -1)
-            except Exception:
-                pass
+        if cache_like and not skip_verify:
+            # 校验这一帧输出确实落盘，通过后才发 ##DONE；
+            # 静默没写盘（render 不抛异常但文件不存在）在这里被拦下。
+            _outname, outp = get_output_path(target, f)
+            if not outp:
+                if not warned_no_path:
+                    warned_no_path = True
+                    emit("##NOTE",
+                         "无法解析节点输出路径，跳过输出文件校验：%s" % target.path())
+            else:
+                ok, why, size = verify_output_file(outp, f)
+                if not ok:
+                    emit("##FAIL", why)
+                    return 3
+                if size is not None:
+                    sizes.append(size)
         emit("##DONE", f)
 
     if canceled:
@@ -257,7 +355,8 @@ def main():
 
     # 空的 bgeo.sc 约 900 字节。整段缓存全都这么小，等于什么都没缓存出来，
     # 与其报「完成」让人后面渲染才发现没东西，不如当成失败喊出来。
-    if proxy is not None and len(sizes) >= 2 and all(0 <= s < 1024 for s in sizes):
+    if cache_like and not skip_verify and sizes and all(
+            s < EMPTY_CACHE_BYTES for s in sizes):
         emit("##FAIL",
              "全部 %d 帧的输出都小于 1KB，缓存内容是空的（请检查该节点上游"
              "是否有解算/几何数据，或 Load From Disk 是否仍未关闭）" % len(sizes))

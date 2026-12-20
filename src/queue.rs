@@ -838,6 +838,14 @@ fn run(rx: Receiver<Cmd>, evt: Sender<Event>, db: Db, cmd_tx: Sender<Cmd>) {
                                     log(&evt, format!("[{}] 已取消", r.spec.title()));
                                 }
                                 WResult::Fail(m) => {
+                                    // 所有帧都报过 DONE 之后仍然失败（例如缓存整体校验：
+                                    // 每帧都写了但全是空几何）。这些帧不可信，先清掉，
+                                    // 否则重试时 free_frames 为空没法重跑，调度段的
+                                    // 「Queued + all_done → Success」还会把这次失败洗成成功。
+                                    if r.all_done() {
+                                        r.done.clear();
+                                        db.clear_frames(&r.spec.id);
+                                    }
                                     r.attempts += 1;
                                     if r.attempts <= max_retries {
                                         r.status = JobStatus::Queued;
@@ -968,6 +976,13 @@ fn run(rx: Receiver<Cmd>, evt: Sender<Event>, db: Db, cmd_tx: Sender<Cmd>) {
                                         db.update_job_status(&r.spec, r.status, r.attempts);
                                     }
                                     DoneKind::Preflight | DoneKind::Fail => {
+                                        // 同本地 Fail：帧都齐了还失败的话，说明已报完成的
+                                        // 帧整体不可信（空缓存等），清掉再重试，别被
+                                        // 调度段的 all_done 兜底改成 Success。
+                                        if r.all_done() {
+                                            r.done.clear();
+                                            db.clear_frames(&r.spec.id);
+                                        }
                                         r.attempts += 1;
                                         // 下次重试别再派回这台：同一块在同一台反复失败
                                         // 是 attempts 被白白烧完的最常见原因
@@ -1520,6 +1535,7 @@ fn run_worker(
     let mut done_frames = 0u32;
     let mut last_done: Option<Instant> = None;
     let mut result: Option<WResult> = None;
+    let mut finish_seen = false;
     let mut cancel_at: Option<Instant> = None;
     let mut killed = false;
 
@@ -1576,7 +1592,9 @@ fn run_worker(
                     "CANCELED" => {
                         result = Some(WResult::Canceled);
                     }
-                    "FINISH" => {}
+                    "FINISH" => {
+                        finish_seen = true;
+                    }
                     _ => {
                         let _ = evt.send(Event::Log(format!(
                             "{}  [{}] {}",
@@ -1599,10 +1617,16 @@ fn run_worker(
         let exited = match child.try_wait() {
             Ok(Some(status)) => {
                 if result.is_none() {
-                    result = Some(if status.success() {
-                        WResult::Ok
-                    } else {
+                    // 正常退出 0 还不够：必须有 render.py 主动发出的 ##FINISH。
+                    // 少了它说明输出可能被截断 / 脚本换了不认识的东西，不能当成功。
+                    result = Some(if !status.success() {
                         WResult::Fail(format!("hython 退出码 {:?}", status.code()))
+                    } else if !finish_seen {
+                        WResult::Fail(
+                            "hython 正常退出但没有 ##FINISH 标记（输出可能被截断）".into(),
+                        )
+                    } else {
+                        WResult::Ok
                     });
                 }
                 true
