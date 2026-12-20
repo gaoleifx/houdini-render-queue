@@ -346,6 +346,16 @@ impl Db {
         );
     }
 
+    /// 只撤销指定的若干帧（失败分片整体回滚用，别的分片/已完成帧不动）。
+    pub fn unmark_frames(&self, id: &str, frames: &[i32]) {
+        for f in frames {
+            let _ = self.conn.execute(
+                "DELETE FROM frames WHERE job_id=?1 AND frame=?2",
+                params![id, f],
+            );
+        }
+    }
+
     pub fn clear_frames(&self, id: &str) {
         let _ = self
             .conn

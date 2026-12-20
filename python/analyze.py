@@ -104,13 +104,24 @@ def get_output_parm(node):
     for name in PATH_PARMS:
         p = node.parm(name)
         if p is not None:
+            val = None
+            # 优先取未展开的原始字符串：保留 $F/$F4 模板，Rust 侧判断
+            # 「输出是否带帧变量 → 能否多机分片」依赖它。真实 Houdini 里
+            # eval() 有可能已经按当前帧展开成固定帧号，多机就永远不切片。
             try:
-                val = p.eval()
+                un = getattr(p, "unexpandedString", None)
+                if callable(un):
+                    val = un()
             except Exception:
+                val = None
+            if not val:
                 try:
-                    val = p.evalAsString()
+                    val = p.eval()
                 except Exception:
-                    continue
+                    try:
+                        val = p.evalAsString()
+                    except Exception:
+                        continue
             # __render__.usd 之类是 Houdini 内部的临时文件，不是用户要的输出
             if val and not str(val).startswith("__render__"):
                 return name, str(val)

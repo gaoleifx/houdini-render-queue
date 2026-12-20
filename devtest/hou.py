@@ -36,8 +36,10 @@ def expandString(s):
 
 
 class Parm:
-    def __init__(self, v):
+    def __init__(self, v, owner=None, name=None):
         self.v = v
+        self._owner = owner
+        self._name = name
 
     def eval(self):
         return self.v
@@ -45,8 +47,14 @@ class Parm:
     def evalAsString(self):
         return str(self.v)
 
+    def unexpandedString(self):
+        # 假 parm 里存的就是原始模板字符串（$HIP/...$F4...）
+        return str(self.v)
+
     def set(self, v):
         self.v = v
+        if self._owner is not None and self._name:
+            self._owner._parms[self._name] = v
 
 
 class NodeType:
@@ -57,7 +65,7 @@ class NodeType:
         return self.n
 
 
-class Node:
+class _NodeBase:
     def __init__(self, path, type_name, parms=None, children=None):
         self._path = path
         self._type = type_name
@@ -72,11 +80,24 @@ class Node:
 
     def parm(self, n):
         v = self._parms.get(n)
-        return Parm(v) if v is not None else None
+        return Parm(v, self, n) if v is not None else None
 
     def children(self):
         return self._children
 
+    def createNode(self, type_name, name):
+        # 渲染代理 ROP（render.py 给 SOP 缓存建的 geometry 节点）用
+        parms = {
+            "soppath": "", "sopoutput": "", "mkpath": 0,
+            "f1": 1, "f2": 1,
+        }
+        n = Node("%s/%s" % (self._path.rstrip("/"), name), type_name, parms)
+        self._children.append(n)
+        _INDEX[n.path()] = n
+        return n
+
+
+class Node(_NodeBase):
     def render(self, frame_range=None):
         if frame_range:
             setFrame(frame_range[0])
@@ -91,6 +112,15 @@ class Node:
             payload = b"e" * 64
         elif os.environ.get("HRQ_FAKE_ZERO") == "1":
             payload = b""
+        else:
+            # 只让指定帧号及之前的帧写小文件（模拟「混合空帧」）
+            eb = os.environ.get("HRQ_FAKE_EMPTY_BEFORE")
+            if eb:
+                try:
+                    if _current_frame <= int(eb):
+                        payload = b"e" * 64
+                except ValueError:
+                    pass
         if out and os.environ.get("HRQ_FAKE_NOFILE") != "1":
             path = expandString(out)
             d = os.path.dirname(path)
@@ -103,8 +133,12 @@ class Node:
         time.sleep(float(os.environ.get("HRQ_FAKE_FRAME_SEC", "0.08")))
 
 
-class SopNode(Node):
-    """SOP 节点：render.py 会 isinstance(node, hou.SopNode) 判断要不要关 Load From Disk"""
+class SopNode(_NodeBase):
+    """SOP 节点：真实 Houdini 的 SopNode 没有 render()。
+
+    render.py 会 isinstance(node, hou.SopNode) 且 hasattr(node, "render") 为假
+    时走「缓存代理 ROP」路径；同时用来测 close Load From Disk。"""
+    pass
 
 
 def _build():
@@ -123,6 +157,12 @@ def _build():
              {"filename": "$HIP/geo/abc.$F4.abc"}),
         SopNode("/obj/efx_geo/cache_out", "filecache::2.0",
                 {"sopoutput": "$HIP/geo/efx.$F4.bgeo.sc", "f1": 1, "f2": 8}),
+        # 非 4 位帧号：$F / $F3 这类模板必须能还原成帧变量，否则多帧会写同一个文件
+        SopNode("/obj/efx_geo/short_cache", "filecache::2.0",
+                {"sopoutput": "$HIP/geo/short.$F.bgeo.sc", "f1": 1, "f2": 8}),
+        # 常量路径（不含帧号）：多帧缓存代理必须直接拒绝
+        SopNode("/obj/efx_geo/const_cache", "filecache::2.0",
+                {"sopoutput": "$HIP/geo/const_flat.bgeo.sc", "f1": 1, "f2": 8}),
     ])
     return {
         "/out": Node("/out", "root", {}, [geo, abc, ifd, misc]),

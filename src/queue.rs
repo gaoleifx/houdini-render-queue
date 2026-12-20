@@ -226,6 +226,83 @@ impl Rt {
     }
 }
 
+/// 失败时回滚「失败的那一批」已完成的帧。
+///
+/// 批次把全部帧都报过 `##DONE` 之后才失败（典型是结尾的空缓存整体校验）：
+/// 这些帧不可信，要从 done 和库里撤掉，重试才会重新跑。以前只在 `all_done()`
+/// 时清全部——多机分片下失败分片还没等别的分片跑完，`all_done()` 是 false，
+/// 于是失败分片的帧永久留在 done 里（重试不再跑、最后被调度段兜底洗成成功）。
+///
+/// 只撤失败的那一批；别的成功分片、以及批次里尚未报完成的帧不受影响。
+/// 批次只跑了一部分就失败（中途某帧抛异常）时保留已完成的帧，按断点续渲继续。
+/// 最后兜底：撤完仍「全齐」（说明这次失败没法归因到具体帧，例如空批次），
+/// 清掉全部完成帧，别让 `Queued + all_done → Success` 把失败洗成成功。
+fn rollback_failed_batch(r: &mut Rt, batch: &[i32], db: &Db, evt: &Sender<Event>) {
+    let all_batch_done = !batch.is_empty() && batch.iter().all(|f| r.done.contains(f));
+    if all_batch_done {
+        let dropped: Vec<i32> = batch
+            .iter()
+            .copied()
+            .filter(|f| r.done.remove(f))
+            .collect();
+        if !dropped.is_empty() {
+            db.unmark_frames(&r.spec.id, &dropped);
+            log(
+                evt,
+                format!(
+                    "[{}] 回滚本批 {} 帧的完成记录（失败分片整批不可信，重试时重跑）",
+                    r.spec.title(),
+                    dropped.len()
+                ),
+            );
+        }
+    }
+    if r.all_done() {
+        r.done.clear();
+        db.clear_frames(&r.spec.id);
+    }
+}
+
+/// 线程/分片报「成功」但自己认领的帧没收齐（`##FINISH` 到了却缺 `##DONE`）。
+///
+/// 不处理的话：状态留在 Queued/Running、`attempts` 不涨，缺的帧反复重派又反复
+/// 缺，变成无限重跑。这里按一次失败计次，超过重试次数转 Failed。
+/// 返回 true 表示确实缺帧并已按失败处理（状态/日志/计次都改好了）。
+fn fail_incomplete_finish(
+    r: &mut Rt,
+    source: &str,
+    assigned: usize,
+    missing: usize,
+    evt: &Sender<Event>,
+    max_retries: u32,
+) -> bool {
+    if missing == 0 {
+        return false;
+    }
+    r.attempts += 1;
+    let what = format!(
+        "{source} 正常结束但漏报帧的完成标记（认领 {assigned} 帧，缺 {missing} 帧）"
+    );
+    if r.attempts <= max_retries {
+        r.status = JobStatus::Queued;
+        r.message = format!("第 {} 次重试", r.attempts);
+        log(
+            evt,
+            format!(
+                "[{}] {}，准备第 {} 次重试",
+                r.spec.title(),
+                what,
+                r.attempts
+            ),
+        );
+    } else {
+        r.status = JobStatus::Failed;
+        r.message = what.clone();
+        log(evt, format!("[{}] 失败：{}", r.spec.title(), what));
+    }
+    true
+}
+
 #[derive(Clone)]
 pub struct Engine {
     tx: Sender<Cmd>,
@@ -792,7 +869,9 @@ fn run(rx: Receiver<Cmd>, evt: Sender<Event>, db: Db, cmd_tx: Sender<Cmd>) {
                 Ok(WMsg::Done(id, res, p)) => {
                     if let Some(r) = rt.iter_mut().find(|r| r.spec.id == id) {
                         r.running = false;
-                        // 本地线程退出：它认领过的帧全部释放（没跑完的回到可调度池）
+                        // 本地线程退出：它认领过的帧全部释放（没跑完的回到可调度池）。
+                        // 先留一份本批帧清单：失败时要按批次回滚，Ok 时要核对有没有漏报。
+                        let batch: Vec<i32> = r.local.iter().copied().collect();
                         r.local.clear();
                         if p.frame_ms > 0 {
                             // 本地跑的也是同一个 hip 同样的帧，实测数一样能用来算块大小
@@ -806,9 +885,22 @@ fn run(rx: Receiver<Cmd>, evt: Sender<Event>, db: Db, cmd_tx: Sender<Cmd>) {
                         } else {
                             match res {
                                 WResult::Ok => {
-                                    // 本地可能只跑了一部分帧（其余在远端 worker 上），
-                                    // 还有活没完就别提前判成功
-                                    if r.all_done() {
+                                    // 正常结束却漏报了自己认领的帧（##FINISH 到了但缺
+                                    // ##DONE）：按失败计次，避免无休止重跑同一批帧。
+                                    let missing =
+                                        batch.iter().filter(|f| !r.done.contains(f)).count();
+                                    if fail_incomplete_finish(
+                                        r,
+                                        "hython",
+                                        batch.len(),
+                                        missing,
+                                        &evt,
+                                        max_retries,
+                                    ) {
+                                        // 已在上面按失败处理
+                                    } else if r.all_done() {
+                                        // 本地可能只跑了一部分帧（其余在远端 worker 上），
+                                        // 还有活没完就别提前判成功
                                         r.status = JobStatus::Success;
                                         r.message.clear();
                                         log(
@@ -838,14 +930,10 @@ fn run(rx: Receiver<Cmd>, evt: Sender<Event>, db: Db, cmd_tx: Sender<Cmd>) {
                                     log(&evt, format!("[{}] 已取消", r.spec.title()));
                                 }
                                 WResult::Fail(m) => {
-                                    // 所有帧都报过 DONE 之后仍然失败（例如缓存整体校验：
-                                    // 每帧都写了但全是空几何）。这些帧不可信，先清掉，
-                                    // 否则重试时 free_frames 为空没法重跑，调度段的
-                                    // 「Queued + all_done → Success」还会把这次失败洗成成功。
-                                    if r.all_done() {
-                                        r.done.clear();
-                                        db.clear_frames(&r.spec.id);
-                                    }
+                                    // 本批帧若全报过 DONE（例如缓存整体校验：每帧都写了但
+                                    // 全是空几何），整批不可信，只回滚这一批并清掉它们的
+                                    // 完成记录，重试才会重跑；别的分片不受影响。
+                                    rollback_failed_batch(r, &batch, &db, &evt);
                                     r.attempts += 1;
                                     if r.attempts <= max_retries {
                                         r.status = JobStatus::Queued;
@@ -924,7 +1012,24 @@ fn run(rx: Receiver<Cmd>, evt: Sender<Event>, db: Db, cmd_tx: Sender<Cmd>) {
                                     DoneKind::Ok => {
                                         // 这台上过了就没问题，之前拉黑的记录作废
                                         r.avoid.remove(&host);
-                                        if r.all_done() {
+                                        // 这块报成功却没把自己帧全报完（##FINISH 到但缺
+                                        // ##DONE）：按失败计次，别无限重派同一批帧。
+                                        let missing = frames
+                                            .iter()
+                                            .filter(|f| !r.done.contains(f))
+                                            .count();
+                                        if fail_incomplete_finish(
+                                            r,
+                                            &format!("{host} 分片"),
+                                            frames.len(),
+                                            missing,
+                                            &evt,
+                                            max_retries,
+                                        ) {
+                                            db.update_job_status(
+                                                &r.spec, r.status, r.attempts,
+                                            );
+                                        } else if r.all_done() {
                                             r.status = JobStatus::Success;
                                             r.message.clear();
                                             log(
@@ -976,13 +1081,12 @@ fn run(rx: Receiver<Cmd>, evt: Sender<Event>, db: Db, cmd_tx: Sender<Cmd>) {
                                         db.update_job_status(&r.spec, r.status, r.attempts);
                                     }
                                     DoneKind::Preflight | DoneKind::Fail => {
-                                        // 同本地 Fail：帧都齐了还失败的话，说明已报完成的
-                                        // 帧整体不可信（空缓存等），清掉再重试，别被
-                                        // 调度段的 all_done 兜底改成 Success。
-                                        if r.all_done() {
-                                            r.done.clear();
-                                            db.clear_frames(&r.spec.id);
-                                        }
+                                        // 同本地 Fail：只回滚失败的这个分片（帧都报完
+                                        // 才失败的校验型错误），别的分片/已成功帧不动；
+                                        // 不再只在整任务 all_done 时清全部（多机分片下
+                                        // 失败分片会因此永远留在 done 里补不回来，最后
+                                        // 调度段还会把失败兜底成 Success）。
+                                        rollback_failed_batch(r, &frames, &db, &evt);
                                         r.attempts += 1;
                                         // 下次重试别再派回这台：同一块在同一台反复失败
                                         // 是 attempts 被白白烧完的最常见原因

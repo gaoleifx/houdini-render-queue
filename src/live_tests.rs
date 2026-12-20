@@ -70,6 +70,74 @@ fn untouched_cache_hython() -> Option<PathBuf> {
     Some(bat)
 }
 
+/// 按分片内容决定成败的假 hython 包装脚本：块内帧号全都 <= low_max 时
+/// 写空缓存（HRQ_FAKE_EMPTY=1），其余块正常写。用来构造「一个分片空缓存
+/// 失败、另一个分片正常成功」的场景。
+fn split_empty_hython(tag: &str, low_max: i32) -> Option<PathBuf> {
+    fake_hython()?;
+    let dir = std::env::temp_dir().join("hrq-live").join(tag);
+    std::fs::create_dir_all(&dir).ok()?;
+    let devtest = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("devtest");
+    let py = dir.join("split_wrapper.py");
+    let script = r#"
+import json, os, subprocess, sys
+args = sys.argv[1:]
+plan = args[args.index("--plan") + 1]
+with open(plan, encoding="utf-8") as fh:
+    frames = json.load(fh).get("frames", [])
+low = int(os.environ.get("HRQ_SPLIT_LOW", "0"))
+env = os.environ.copy()
+if frames and max(frames) <= low:
+    env["HRQ_FAKE_EMPTY"] = "1"
+    env["HRQ_FAKE_FRAME_SEC"] = "0.01"
+else:
+    env["HRQ_FAKE_FRAME_SEC"] = "0.05"
+sys.exit(subprocess.call([sys.executable] + args, env=env))
+"#;
+    std::fs::write(&py, script.trim_start()).ok()?;
+    let bat = dir.join("hython_split.bat");
+    let body = format!(
+        "@echo off\r\nset \"PYTHONPATH={}\"\r\nset \"HRQ_SPLIT_LOW={}\"\r\npython \"{}\" %*\r\n",
+        devtest.display(),
+        low_max,
+        py.display()
+    );
+    std::fs::write(&bat, body).ok()?;
+    Some(bat)
+}
+
+/// 丢掉 ##DONE 行的假 hython 包装脚本（模拟 ##FINISH 到了却漏帧回报）。
+fn drop_done_hython() -> Option<PathBuf> {
+    fake_hython()?;
+    let dir = std::env::temp_dir().join("hrq-live").join("drop-done");
+    std::fs::create_dir_all(&dir).ok()?;
+    let devtest = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("devtest");
+    let py = dir.join("drop_wrapper.py");
+    let script = r#"
+import subprocess, sys
+p = subprocess.Popen(
+    [sys.executable] + sys.argv[1:],
+    stdout=subprocess.PIPE, text=True, encoding="utf-8",
+    errors="replace", bufsize=1,
+)
+for line in p.stdout:
+    if line.startswith('##DONE'):
+        continue
+    sys.stdout.write(line)
+    sys.stdout.flush()
+sys.exit(p.wait())
+"#;
+    std::fs::write(&py, script.trim_start()).ok()?;
+    let bat = dir.join("hython_drop_done.bat");
+    let body = format!(
+        "@echo off\r\nset \"PYTHONPATH={}\"\r\nset \"HRQ_FAKE_FRAME_SEC=0.01\"\r\npython \"{}\" %*\r\n",
+        devtest.display(),
+        py.display()
+    );
+    std::fs::write(&bat, body).ok()?;
+    Some(bat)
+}
+
 /// 假 hou 的 $HIP 固定为 devtest/out，缓存输出落在 devtest/out/geo/cache.####.bgeo.sc
 fn cache_out_path(frame: i32) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -100,6 +168,35 @@ fn spawn_worker(
         .arg(token)
         .arg("--slots")
         .arg(slots.to_string())
+        .env("HRQ_HYTHON", hy)
+        .env("HRQ_FAKE_FRAME_SEC", frame_sec)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("起不来 worker 子进程");
+    Proc(child)
+}
+
+/// 带自定义主机名的 worker（同机多 worker 回归用，避免主机名相同被当成同一台）
+fn spawn_named_worker(
+    exe: &Path,
+    hy: &Path,
+    port: u16,
+    token: &str,
+    slots: u32,
+    frame_sec: &str,
+    host: &str,
+) -> Proc {
+    let child = Command::new(exe)
+        .arg("--worker")
+        .arg("--connect")
+        .arg(format!("127.0.0.1:{port}"))
+        .arg("--token")
+        .arg(token)
+        .arg("--slots")
+        .arg(slots.to_string())
+        .arg("--host")
+        .arg(host)
         .env("HRQ_HYTHON", hy)
         .env("HRQ_FAKE_FRAME_SEC", frame_sec)
         .stdout(Stdio::null())
@@ -1631,5 +1728,105 @@ fn live_engine_old_cache_overwrite_succeeds() {
         assert_eq!(got.len(), 2048);
         assert!(got.starts_with(b"fake"), "第 {f} 帧文件没被覆写");
     }
+    eng.send(Cmd::Shutdown);
+}
+
+// ===================== 多分片：失败分片不能把整任务洗成成功 =====================
+//
+// 40 帧两个分片：低帧分片（<=9940）空缓存失败，高帧分片正常成功。
+// 旧逻辑只在整任务 all_done 时清完成帧：失败分片已报的 DONE 留在 done 里，
+// 高帧分片跑完 → all_done 成立 → 调度段/Ok 分支直接把任务改成 Success，
+// 空缓存分片永远补不回来。现在必须按失败批次回滚并最终 Failed。
+
+#[test]
+fn live_engine_empty_cache_one_chunk_does_not_wash_success() {
+    let (Some(exe), Some(_hy)) = (worker_exe(), fake_hython()) else {
+        return;
+    };
+    let Some(bad) = split_empty_hython("empty-cache-split", 9940) else {
+        return;
+    };
+    let hip = fake_hip("empty-cache-split");
+    let (eng, erx, hub, _w) = rig("empty-cache-split", 17956, &exe, &bad);
+    // 第二台 worker 用不同主机名：失败分片被拉黑后，重试才会落到另一台
+    let _w2 = spawn_named_worker(&exe, &bad, 17956, "", 1, "0.05", "TEST-W2");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < deadline && hub.online_count() < 2 {
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(hub.online_count(), 2, "第二台 worker 没上线");
+
+    eng.send(Cmd::SetRetries(1));
+    eng.send(Cmd::SetLocalJoin(false));
+    let frames = FrameSet::parse("9921-9960").unwrap();
+    eng.send(Cmd::SetJobs(vec![job("k::6002", &hip, &bad, frames)]));
+    eng.send(Cmd::Start);
+
+    let (views, logs) = pump_until(&erx, JobStatus::Failed, Duration::from_secs(120));
+    let j = views.first().expect("队列空了");
+    let text = logs.join("\n");
+    assert_eq!(
+        j.status,
+        JobStatus::Failed.label(),
+        "失败分片把整个任务洗成了成功（status={}, progress={}, message={:?}）：\n{}",
+        j.status,
+        j.progress,
+        j.message,
+        text
+    );
+    assert!(
+        j.message.contains("缓存内容是空的"),
+        "失败原因没透出来：{:?}\n{}",
+        j.message,
+        text
+    );
+    assert!(
+        text.contains("回滚本批"),
+        "失败分片的完成帧没有被回滚：\n{}",
+        text
+    );
+    eng.send(Cmd::Shutdown);
+}
+
+// ===================== FINISH 到了但漏 DONE：不能无限重跑 =====================
+//
+// 假 hython 把 ##DONE 全过滤掉：脚本写盘正常、退出码 0、##FINISH 也发了。
+// 旧逻辑 Ok 但帧没收齐时把状态放回 Queued 且不涨 attempts → 同一批帧
+// 反复重派、永远跑不完。现在应按失败计次，超过重试次数转 Failed。
+
+#[test]
+fn live_engine_missing_done_lines_fails_bounded() {
+    let Some(hy) = drop_done_hython() else {
+        return;
+    };
+    let dir = std::env::temp_dir()
+        .join("hrq-live")
+        .join("missing-done")
+        .join("appdata");
+    let _ = std::fs::remove_dir_all(&dir);
+    let db = Db::open_at(&dir.join("state.db")).unwrap();
+    let (etx, erx) = std::sync::mpsc::channel::<Event>();
+    let eng = Engine::spawn(etx, db);
+    let hip = fake_hip("missing-done");
+    let frames = FrameSet::parse("9991-9992").unwrap();
+    eng.send(Cmd::SetRetries(1));
+    eng.send(Cmd::SetJobs(vec![job("k::6003", &hip, &hy, frames)]));
+    eng.send(Cmd::Start);
+
+    let (views, logs) = pump_until(&erx, JobStatus::Failed, Duration::from_secs(60));
+    let j = views.first().expect("队列空了");
+    assert_eq!(
+        j.status,
+        JobStatus::Failed.label(),
+        "漏 DONE 帧的任务没有收敛到失败（status={}, progress={}）：\n{}",
+        j.status,
+        j.progress,
+        logs.join("\n")
+    );
+    assert!(
+        j.message.contains("漏报帧"),
+        "失败原因没透出来：{:?}",
+        j.message
+    );
     eng.send(Cmd::Shutdown);
 }

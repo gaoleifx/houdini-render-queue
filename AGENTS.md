@@ -52,8 +52,8 @@ src/snap.rs        43 行，`--snapshot` 截图（调试用）
 src/fonts.rs      约 150 行，枚举本机系统字体（fontdb），给字体设置下拉框用
 
 ui/app.slint     1369 行，全部界面：顶栏 / 三栏（工程、节点、队列）/ 日志列 / 底部状态栏
-python/analyze.py 255 行，在 hython 里枚举输出节点 → JSON
-python/render.py  432 行，在 hython 里按帧渲染 + 缓存输出校验（含旧缓存未更新拦截）→ `##` 标记行
+python/analyze.py 277 行，在 hython 里枚举输出节点 → JSON
+python/render.py  516 行，在 hython 里按帧渲染 + 缓存输出校验（含旧缓存未更新拦截）→ `##` 标记行
 
 devtest/         不装 Houdini 也能跑的回归环境（假 hou 模块 + 假 hip + 探针脚本）
 tools/           图标生成与校验脚本（PIL + ctypes）
@@ -245,9 +245,9 @@ worker 侧两个坑：
 | `##READY` | 工程加载完、节点已定位 | 解除 300s 启动超时 |
 | `##FRAME f` | 开始跑第 f 帧 | 忽略（进度靠 DONE 累加） |
 | `##DONE f` | 第 f 帧完成（缓存类节点已校验输出由本次渲染新写落盘且非 0 字节） | 记库、回推进度、写日志 |
-| `##NOTE …` | 提示（如自动关掉了 Load From Disk） | 写日志，不带 `##` 前缀 |
+| `##NOTE …` | 提示（如自动关掉了 Load From Disk / 部分帧输出 <1KB 提醒） | 写日志，不带 `##` 前缀 |
 | `##PREFLIGHT …` | 预检失败（目录不可写 / 磁盘 <500MB） | 任务失败但不重试 |
-| `##FAIL …` | 致命错误（含输出缺失 / 旧缓存未更新 / 0 字节 / 全帧 <1KB 空缓存） | 失败，按 retries 重试；帧已全齐也会先清完成帧 |
+| `##FAIL …` | 致命错误（含输出缺失 / 旧缓存未更新 / 0 字节 / 全帧 <1KB 空缓存 / 多帧写单文件） | 失败，按 retries 重试；整批都已 DONE 时只回滚该批完成帧（多机只撤失败分片） |
 | `##CANCELED` | 收到取消 | 状态「取消」 |
 | `##FINISH` | 全部完成 | 成功必要条件：退出码 0 且收到它才算成功 |
 
@@ -353,7 +353,7 @@ cargo build --release    # 产物 target/release/houdini-render-queue.exe
 2. **隔离状态库**：`APPDATA=<临时目录>`，可以随便灌假任务、随便重启，不动用户真实队列。
 3. **界面回归**：`--snapshot` 出图 + PIL 量像素。**`PostMessage` 伪造点击无效**（winit 不响应），真点击必须 `SetCursorPos` + `mouse_event`；弹层是独立窗口，`--snapshot` 抓不到，要用 `PrintWindow`。
 
-多机（局域网 worker）另有一层真进程回归，`cargo test live_` 五秒跑完：
+多机（局域网 worker）另有一层真进程回归，`cargo test live_` 几秒跑完：
 `src/live_tests.rs` 起**真的 worker 子进程**（同一个 exe 加 `--worker`），
 覆盖握手/派块/逐帧回报/落盘、拒单、2 槽取消、口令退出、主控重启接管、关闭多机、
 以及整个 `queue::Engine` 的切分与取消。依赖 `devtest/inst/22.0.429/bin/hython.bat`，
@@ -386,8 +386,8 @@ python devtest/client_probe.py --master 127.0.0.1:7878 --token TEST01 --host PC-
 1. **别杀用户正在跑的实例**：`taskkill /IM houdini-render-queue.exe` 会连用户自己的队列一起杀。只按 PID 精确结束。
 2. **只拷 `state.db` 不拷 `-wal`** 会读到旧数据；还原时先删 `state.db-wal` / `-shm` 再拷。
 3. **File Cache 的 Load From Disk 必须关**：`filecache::2.0` 开着它时 cook 出来的是「去磁盘读缓存」，新目录没文件 → 空几何，代理 ROP 再把空的 902 字节 bgeo 写回同一路径，整段缓存自我污染。`render.py` 的 `disable_loadfromdisk()` 就是干这个的，别当成多余代码删掉。
-4. **空缓存 / 缺输出 / 旧缓存未更新必须报失败**（2026.3.22，旧缓存拦截 2026.3.23）：缓存类节点（SOP 缓存、`CACHE_TYPES`、缓存扩展名）每帧渲染前后对比输出指纹（`path_signature`：mtime_ns + size，目录取子项快照），要求文件存在且签名变化——旧文件原封不动直接 `##FAIL`「输出文件未更新，仍是上一次渲染的旧文件」，不再拿旧缓存冒充成功；再校验非 0 字节，通过才发 `##DONE`。缺失 / 0 字节 / 未更新直接 `##FAIL`。全帧输出都 <1KB 也判空缓存失败（单帧也查，覆盖所有缓存节点，不只 proxy）。应急关闭开关是 `HRQ_SKIP_OUTPUT_VERIFY=1`；写盘等待轮询 `HRQ_OUTPUT_WAIT_SEC`（默认 2s）。Rust 侧 `##FINISH` 是成功必要条件；且 Fail 时若 `all_done()` 必须先清完成帧（本地 `WResult::Fail` 与远端 `DoneKind::Fail|Preflight` 两处），否则调度段的 `Queued + all_done → Success` 会把失败洗成成功、重试也没帧可跑。假 hou 默认写 2KB，`HRQ_FAKE_EMPTY` / `HRQ_FAKE_ZERO` / `HRQ_FAKE_NOFILE` 模拟异常，`devtest/probe_output_verify.py` 直接回归（含旧缓存未更新/覆写两例；live 用例 `live_engine_old_cache_*`）。
-5. **SOP 缓存节点没有 `render()`**：要临时建一个 `/out` 下的 `geometry` ROP 当代理，帧号从展开路径还原成 `$F4` 模板。
+4. **空缓存 / 缺输出 / 旧缓存未更新必须报失败**（2026.3.22，旧缓存拦截 2026.3.23，分片回滚与加固 2026.3.24）：缓存类节点（SOP 缓存、`CACHE_TYPES`、缓存扩展名）每帧渲染前后对比输出指纹（`path_signature`：mtime_ns + size，目录取子项快照），要求文件存在且签名变化——旧文件原封不动直接 `##FAIL`「输出文件未更新，仍是上一次渲染的旧文件」，不再拿旧缓存冒充成功；再校验非 0 字节，通过才发 `##DONE`。缺失 / 0 字节 / 未更新直接 `##FAIL`。全帧输出都 <1KB 也判空缓存失败（单帧也查，覆盖所有缓存节点，不只 proxy）；部分帧 <1KB 只发 `##NOTE` 提醒。应急关闭开关是 `HRQ_SKIP_OUTPUT_VERIFY=1`；写盘等待轮询 `HRQ_OUTPUT_WAIT_SEC`（默认 2s）；渲染节点默认不校验，`HRQ_VERIFY_RENDER=1` 才启用同一套校验（不做 <1KB 空缓存判定）。Rust 侧 `##FINISH` 是成功必要条件；**失败回滚按批次**：`rollback_failed_batch` 只在失败那一批的帧全报过 DONE 时撤掉该批的 done/DB 记录（多机分片只撤失败分片，别的分片和已成功帧保留），批次没跑完（中途失败）保留已完成帧按断点续渲继续；撤完仍 `all_done` 才兜底清全部，防止调度段 `Queued + all_done → Success` 把失败洗成成功（本地 `WResult::Fail` / 远端 `DoneKind::Fail|Preflight` 都走它）。另外 `WResult::Ok` / `DoneKind::Ok` 若自己认领的帧没收齐（FINISH 到了但缺 DONE），`fail_incomplete_finish` 按失败计次，超过重试转 Failed，不再无限重跑。假 hou 默认写 2KB，`HRQ_FAKE_EMPTY` / `HRQ_FAKE_ZERO` / `HRQ_FAKE_NOFILE` / `HRQ_FAKE_EMPTY_BEFORE` 模拟异常，`devtest/probe_output_verify.py` 直接回归（13 项）；live 用例 `live_engine_old_cache_*`、`live_engine_empty_cache_one_chunk_*`、`live_engine_missing_done_lines_*`。
+5. **SOP 缓存节点没有 `render()`**：要临时建一个 `/out` 下的 `geometry` ROP 当代理，帧号从展开路径还原成 `$F` 模板（`derive_frame_template` 支持任意位数：1 位 `$F`、2~4 位 `$F2`~`$F4`，扩展名含 bgeo/abc/usd*/vdb/fbx/gltf 等）。多帧缓存若还原因不出帧变量（常量路径等）直接 `##FAIL`「所有帧会写到同一个文件」，绝不退化成逐帧覆盖同一文件（以前只认 4 位帧号，`$F` / `$F3` 会踩这个坑）。
 6. **`hou.setUpdateMode(Manual)` 下 `node.geometry()` 不触发 cook**，探针会得到 0 点。探上游用 AutoUpdate。
 7. **`HOME` 指到用户主目录 = 所有 package 静默失效**（这是「解析失败」最常见的原因）。hython 拿 `HOME` 当 Houdini 家目录：`HOME=C:\Users\<name>` 时 pref dir 解析成 `C:\Users\<name>\houdini21.0`，`Documents\houdini21.0\packages` 一个都不加载，用到 `axiom_solver_core::3.3` 的 hip 直接 `Bad node type found`。GUI 的 `houdini.exe` 自己会把 `HOME` 改成 `%USERPROFILE%\Documents`，所以只有我们起的子进程会中招。现在 `pyproc::hidden()` 里的 `align_home_env()` 会在 `HOME == %USERPROFILE%` 且没显式 `HOUDINI_USER_PREF_DIR` 时把 `HOME` 摘掉，对齐 GUI 行为；**别删这段**。从 git bash 手动探生产 hip 仍要带 `HOUDINI_USER_PREF_DIR=C:/Users/Gaole/Documents/houdini21.0`（bash 的 `HOME=/c/Users/Gaole` 同样会踩）。排查手法：`hython -c "import hou;print(hou.getenv('HOUDINI_USER_PREF_DIR'))"` 看 pref dir 落在哪。
 8. **状态字符串中英双写**：库和快照里 `status` 可能存 `success` 也可能存 `成功`，`JobStatus::parse` 两者都认。新增状态别忘了同步。

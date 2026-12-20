@@ -22,6 +22,7 @@ plan.json: {"frames": [1,2,3,10,11]}
 import sys
 import os
 import json
+import re
 import time
 import uuid
 import argparse
@@ -82,6 +83,60 @@ def get_output_path(node, frame):
         if expanded:
             return name, expanded
     return None, None
+
+
+# 帧号变量：$F / $F4 / ${F} / ${F4}
+_FRAME_VAR_RE = re.compile(r"\$F\d*|\$\{F\d*\}")
+# 标准缓存输出：扩展名前的任意位数帧号（.1.bgeo / .0001.bgeo.sc / .0001.vdb）
+_FRAME_TAIL_RE = re.compile(
+    r"\.(\d+)(\.(?:bgeo|geo|abc|vdb|usd|usda|usdc|usdz|fbx|gltf|glb)"
+    r"(?:\.sc|\.gz)?)$",
+    re.IGNORECASE,
+)
+
+
+def has_frame_var(s):
+    return bool(s and _FRAME_VAR_RE.search(s))
+
+
+def _frame_token(width):
+    """按展开后的数字宽度还原 $F 模板：1 位用 $F，2~4 位用 $F2/$F3/$F4。"""
+    if 2 <= width <= 4:
+        return "$F%d" % width
+    return "$F"
+
+
+def derive_frame_template(outval, frame):
+    """把某帧的展开路径还原成带 $F 的模板（给缓存代理 ROP 逐帧写盘用）。
+
+    以前只认 4 位帧号：$F（cache.1.bgeo.sc）或 $F3、帧号 >=10000 会把模板
+    原样留下来，代理 ROP 每帧都写同一个文件、逐帧覆盖。这里按实际位数还原：
+      1) 标准缓存扩展名前紧跟的数字段（宽度即补零位数）；
+      2) 兜底：文件名里值等于当前帧号的数字段（优先更长的补零形式）。
+    还原不出帧变量时返回原值，由调用方对多帧直接判失败。
+    """
+    m = _FRAME_TAIL_RE.search(outval)
+    if m:
+        return outval[:m.start()] + "." + _frame_token(len(m.group(1))) + m.group(2)
+    base = os.path.basename(outval)
+    cands = []
+    for mt in re.finditer(r"\d+", base):
+        try:
+            if int(mt.group(0)) == abs(int(frame)):
+                cands.append(mt)
+        except Exception:
+            continue
+    if not cands:
+        return outval
+    # 更长的数字段优先（0001 优先于 1），同长度取更靠后的
+    mt = max(cands, key=lambda x: (len(x.group(0)), x.start()))
+    prefix_len = len(outval) - len(base)
+    return (
+        outval[:prefix_len]
+        + base[: mt.start()]
+        + _frame_token(len(mt.group(0)))
+        + base[mt.end():]
+    )
 
 
 def is_cache_node(node):
@@ -193,12 +248,22 @@ def verify_output_file(path, frame, prev=None):
 
 
 def preflight(node, frames):
-    """返回 (ok, reason)。遍历所有帧收集输出目录：查未展开变量、目录可写、磁盘空间。"""
+    """返回 (ok, reason)。检查输出目录可写、磁盘空间、未展开变量。
+
+    帧数很多时做等比抽样（首/尾 + 均匀采样）：每帧都 setFrame + 求值路径
+    在单目录上万帧时会空转很久，而首尾已足够覆盖 $F 出现在目录里的情况。
+    """
     import shutil
+
+    if len(frames) > 48:
+        step = max(1, (len(frames) - 1) // 46)
+        probes = list(dict.fromkeys([frames[0], frames[-1]] + frames[::step]))
+    else:
+        probes = frames
 
     dirs = []
     seen = set()
-    for f in frames:
+    for f in probes:
         _pname, path = get_output_path(node, f)
         if not path:
             continue
@@ -330,14 +395,19 @@ def main():
             if not outval:
                 emit("##FAIL", "缓存节点没有可用的输出路径")
                 return 3
-            # 展开结果形如 ..._v1.0001.bgeo.sc，把帧号换回 $F4 模板。
-            # 帧号是紧跟在扩展名复合体（.bgeo.sc / .abc / .bgeo）前的 4 位数字。
-            import re
-            template = re.sub(r"\.(\d{4})(\.(?:bgeo|abc|usd|usdz|geo)(?:\.sc|\.gz)?)$",
-                              r".$F4\2", outval)
-            if template == outval:
-                # 兜底：无标准扩展名时，取文件名里最后一段纯 4 位数字
-                template = re.sub(r"(\d{4})(?=[^/\\]*$)", "$F4", outval, count=1)
+            # 展开结果形如 ..._v1.0001.bgeo.sc，把帧号换回 $F 模板（任意位数）。
+            template = derive_frame_template(outval, frames[0])
+            if len(frames) > 1 and not has_frame_var(template):
+                # 模板里没有帧变量：多帧会全部写到同一个文件、逐帧覆盖，
+                # 后面还查不出来（每帧 mtime 都在变）。直接拒绝。
+                emit(
+                    "##FAIL",
+                    "多帧缓存但输出路径里找不到可替换的帧号（$F 模板无效），"
+                    "所有帧会写到同一个文件: %s" % outval,
+                )
+                return 3
+            if not template:
+                template = outval
             out_root = hou.node("/out")
             if out_root is None:
                 emit("##FAIL", "工程中缺少 /out 容器，无法创建缓存代理")
@@ -365,6 +435,11 @@ def main():
         cache_like = looks_like_cache_path(first_out)
     target = proxy if proxy is not None else node
     warned_no_path = False
+    small_frames = []
+    # 渲染节点默认不做强校验（各渲染器落盘时机/多文件输出差异大，避免误伤），
+    # 需要时用 HRQ_VERIFY_RENDER=1 打开同一套「本次确实写盘」校验。
+    verify_render = os.environ.get("HRQ_VERIFY_RENDER") == "1"
+    do_verify = (cache_like or verify_render) and not skip_verify
 
     for f in frames:
         if args.cancel and os.path.exists(args.cancel):
@@ -374,7 +449,7 @@ def main():
         # 渲染前给输出路径拍指纹：渲染后签名没变说明是上一次的旧缓存
         pre_path = None
         prev_sig = None
-        if cache_like and not skip_verify:
+        if do_verify:
             _pname, pre_path = get_output_path(target, f)
             if pre_path:
                 prev_sig = path_signature(pre_path)
@@ -390,7 +465,7 @@ def main():
             traceback.print_exc()
             emit("##FAIL", "帧 %d 渲染失败: %s" % (f, e))
             return 3
-        if cache_like and not skip_verify:
+        if do_verify:
             # 校验这一帧输出确实由本次渲染落盘，通过后才发 ##DONE；
             # 静默没写盘（render 不抛异常）与旧缓存未更新都在这里被拦下。
             _outname, outp = get_output_path(target, f)
@@ -409,6 +484,8 @@ def main():
                     return 3
                 if size is not None:
                     sizes.append(size)
+                    if size < EMPTY_CACHE_BYTES:
+                        small_frames.append(f)
         emit("##DONE", f)
 
     if canceled:
@@ -423,6 +500,13 @@ def main():
              "全部 %d 帧的输出都小于 1KB，缓存内容是空的（请检查该节点上游"
              "是否有解算/几何数据，或 Load From Disk 是否仍未关闭）" % len(sizes))
         return 3
+    # 只有一部分帧特别小：不直接判失败（可能合法小几何），但提醒一句
+    if cache_like and not skip_verify and small_frames and len(small_frames) < len(sizes):
+        shown = ", ".join(str(x) for x in small_frames[:8])
+        more = " 等" if len(small_frames) > 8 else ""
+        emit("##NOTE",
+             "注意：有 %d/%d 帧的输出小于 1KB，可能是空缓存：帧 %s%s"
+             % (len(small_frames), len(sizes), shown, more))
 
     emit("##FINISH")
     return 0
