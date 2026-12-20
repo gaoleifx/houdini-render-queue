@@ -196,6 +196,9 @@ pub struct Project {
     pub global: (i32, i32),
     pub loading: bool,
     pub error: Option<String>,
+    /// hip 身份色槽：同一工程的方块 / 队列色条 / 分组标题共用，互不重复。
+    /// 存在工程身上而不是按下标算：拖动工程排序时颜色跟着走，不会整体换色。
+    pub hip_tone: i32,
 }
 
 impl Project {
@@ -244,6 +247,33 @@ impl JobSpec {
             .next()
             .unwrap_or(&self.node_path)
             .to_string()
+    }
+}
+
+/// 新任务在队列里的落点：同工程已有任务时归入它所在的分组（同一 hip 保持连续），
+/// 组内仍遵守「缓存排在渲染之前」；队列里还没有这个工程就排到队尾。
+///
+/// `items` 是队列当前的 (project_key, category) 序列。若同工程被手动拖成不连续的
+/// 多段，就并入最后一段（最近那个分组）。
+pub fn grouped_insert_pos(
+    items: &[(&str, Category)],
+    key: &str,
+    cat: Category,
+) -> usize {
+    let Some(last) = items.iter().rposition(|(k, _)| *k == key) else {
+        return items.len();
+    };
+    let mut start = last;
+    while start > 0 && items[start - 1].0 == key {
+        start -= 1;
+    }
+    if cat == Category::Cache {
+        (start..=last)
+            .rfind(|&i| items[i].1 == Category::Cache)
+            .map(|i| i + 1)
+            .unwrap_or(start)
+    } else {
+        last + 1
     }
 }
 

@@ -394,7 +394,7 @@ fn shot_of(p: &Project, y: f32, h: f32) -> Shot {
         sub: sub.into(),
         meta: meta.into(),
         tone,
-        hip_tone: hip_slot(&p.key),
+        hip_tone: p.hip_tone,
         y,
         h,
     }
@@ -749,7 +749,14 @@ fn short_job(id: &str) -> String {
 
 /// `me` 是操作端自己的主机名：`None` 表示本机就是调度中心，一切任务都归自己管。
 /// `group` 是 (本组首张, 组名, 本组任务数)，只有首张才显示标题行。
-fn qtask_of(v: &JobView, me: Option<&str>, group: (bool, String, usize), y: f32, h: f32) -> QTask {
+fn qtask_of(
+    v: &JobView,
+    me: Option<&str>,
+    group: (bool, String, usize),
+    y: f32,
+    h: f32,
+    hip_tone: i32,
+) -> QTask {
     let mine = match me {
         None => true,
         // 老数据 owner 是空串（没有这个字段的年代存的），只有调度中心能动
@@ -770,7 +777,7 @@ fn qtask_of(v: &JobView, me: Option<&str>, group: (bool, String, usize), y: f32,
         seq: v.sequential,
         owner: v.owner.clone().into(),
         mine,
-        hip_tone: hip_slot(project_key_of(&v.id)),
+        hip_tone,
         group_first: first,
         group_name: gname.into(),
         group_count: if first {
@@ -798,21 +805,54 @@ fn display_path(p: &std::path::Path) -> String {
     p.display().to_string().replace('\\', "/")
 }
 
-/// hip 身份色槽数，与 ui/app.slint 里 `Hip.tone()` 的分支数必须一致。
-const HIP_SLOTS: u64 = 6;
+/// 操作端没有工程列表时的兜底色槽范围：宽色环里按哈希取一格，实际颜色由界面按
+/// 黄金角展开，同一个 hip 始终同一色（主机端则用工程自己的互不重复色槽）。
+const HIP_HASH_SLOTS: u64 = 360;
 
-/// hip 的身份色槽：同一个 hip 永远同一色。
-///
-/// 用哈希而不是「按工程在列表里的序号」：工程增删、上下移动之后颜色不该整体换一遍，
-/// 否则用户刚记住的颜色就失效了。
-fn hip_slot(key: &str) -> i32 {
+/// 兜底色槽：按 key 哈希，不引依赖的 FNV-1a
+fn hip_slot_hash(key: &str) -> i32 {
     // FNV-1a：够短、分布均匀，不引依赖
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in key.as_bytes() {
         h ^= *b as u64;
         h = h.wrapping_mul(0x100_0000_01b3);
     }
-    (h % HIP_SLOTS) as i32
+    (h % HIP_HASH_SLOTS) as i32
+}
+
+/// 任务所属工程的身份色槽：工程列表里有就用工程自己的（和左栏方块同色），
+/// 操作端没有工程列表，退回哈希槽。
+fn hip_tone_of(app: &App, key: &str) -> i32 {
+    app.projects
+        .iter()
+        .find(|p| p.key == key)
+        .map(|p| p.hip_tone)
+        .unwrap_or_else(|| hip_slot_hash(key))
+}
+
+/// 下一个空闲色槽：新工程拿当前没被占用的最小槽，保证项目区方块颜色互不重复。
+fn next_free_hip_tone(projects: &[Project]) -> i32 {
+    let mut tone = 0;
+    while projects.iter().any(|p| p.hip_tone == tone) {
+        tone += 1;
+    }
+    tone
+}
+
+/// 读库/老数据里所有工程的色槽可能都是 0：按列表顺序重排成互不重复的槽。
+/// 已经有唯一值的工程保持原槽不变（启动后颜色稳定）。
+fn ensure_unique_hip_tones(projects: &mut [Project]) {
+    let mut used: Vec<i32> = Vec::new();
+    for p in projects.iter_mut() {
+        if p.hip_tone < 0 || used.contains(&p.hip_tone) {
+            let mut tone = 0;
+            while used.contains(&tone) {
+                tone += 1;
+            }
+            p.hip_tone = tone;
+        }
+        used.push(p.hip_tone);
+    }
 }
 
 /// 分组标题用的 hip 名：工程 key 的文件名去扩展名。
@@ -1022,12 +1062,14 @@ fn rebuild_queue(ui: &AppWindow, app: &App) {
         let v = &app.views[i];
         let p = pos_of[i];
         let (first, count) = flags[p];
+        let hip_tone = hip_tone_of(app, project_key_of(&v.id));
         qtask_of(
             v,
             me,
             (first, hip_label_of(&v.id, &v.shot), count),
             ys[i],
             row_h,
+            hip_tone,
         )
     };
     if model.row_count() == n {
@@ -1179,7 +1221,7 @@ fn make_spec(app: &App, pi: usize, ni: usize) -> Option<JobSpec> {
     })
 }
 
-/// 插入任务：缓存永远排在渲染之前（自动依赖排序，之后可手动上下调）
+/// 插入任务：同工程的归入自己的分组，组内缓存永远排在渲染之前（之后可手动上下调）
 fn insert_job(app: &mut App, spec: JobSpec) {
     // 判重看「已入队」而不是 app.jobs：操作端的 app.jobs 永远是空的，
     // 用后者判会让同一节点被反复提交
@@ -1190,7 +1232,7 @@ fn insert_job(app: &mut App, spec: JobSpec) {
     app.queued.insert(spec.id.clone(), JobStatus::Queued);
     let title = spec.title();
     if app.back.is_client() {
-        // 操作端：位置由对端按 ord 决定（一律排到队尾）。这里只攒着，
+        // 操作端：位置由对端按工程分组决定（没有对应工程时排到队尾）。这里只攒着，
         // 等 sync_jobs 一次性发出去——勾 30 个节点不该发 30 条消息
         app.submit_buf.push(spec);
         app.log_dirty = true;
@@ -1201,14 +1243,14 @@ fn insert_job(app: &mut App, spec: JobSpec) {
         ));
         return;
     }
-    let pos = if spec.category == Category::Cache {
-        app.jobs
+    // 归入同一工程的分组里（没有该工程时排到队尾），组内仍缓存先于渲染
+    let pos = {
+        let items: Vec<(&str, Category)> = app
+            .jobs
             .iter()
-            .rposition(|j| j.category == Category::Cache)
-            .map(|i| i + 1)
-            .unwrap_or(0)
-    } else {
-        app.jobs.len()
+            .map(|j| (j.project_key.as_str(), j.category))
+            .collect();
+        grouped_insert_pos(&items, &spec.project_key, spec.category)
     };
     app.jobs.insert(pos, spec);
     app.log_dirty = true;
@@ -2127,6 +2169,7 @@ fn add_paths(ui: &AppWindow, app: &mut App, paths: Vec<PathBuf>) {
             global: (1, 100),
             loading: true,
             error: None,
+            hip_tone: next_free_hip_tone(&app.projects),
         };
         push_log(
             app,
@@ -2290,6 +2333,45 @@ fn restore_win_size(ui: &AppWindow, app: &App) {
     if max {
         ui.window().set_maximized(true);
     }
+}
+
+/// 退出确认框的说明文字：按当前执行中 / 排队的任务数给不同提醒。
+/// 没有任务在执行时返回 `None` —— 这时不需要确认，关窗直接退出。
+/// 只看计数、不读界面属性，方便直接单测。
+fn quit_hint_text(running: usize, queued: usize) -> Option<String> {
+    if running == 0 {
+        return None;
+    }
+    Some(if queued == 0 {
+        format!("当前有 {running} 个任务正在执行，退出将中断本次队列运行。")
+    } else {
+        format!("当前有 {running} 个任务正在执行、{queued} 个排队等待，退出将中断本次队列运行。")
+    })
+}
+
+/// 当前快照里执行中 / 排队中的任务数（已结束的不算）。
+fn quit_confirm_counts(app: &App) -> (usize, usize) {
+    let mut running = 0;
+    let mut queued = 0;
+    for v in &app.views {
+        match JobStatus::parse(&v.status) {
+            JobStatus::Running => running += 1,
+            JobStatus::Queued => queued += 1,
+            _ => {}
+        }
+    }
+    (running, queued)
+}
+
+/// 弹退出确认浮层：仅当有任务正在执行时打开，并返回是否打开了。
+fn show_quit_confirm(ui: &AppWindow, app: &App) -> bool {
+    let (running, queued) = quit_confirm_counts(app);
+    let Some(hint) = quit_hint_text(running, queued) else {
+        return false;
+    };
+    ui.set_quit_hint(hint.into());
+    ui.set_quit_confirm_open(true);
+    true
 }
 
 /// 把当前窗口尺寸记进 meta。物理像素按 scale-factor 折回逻辑像素再存，
@@ -2504,6 +2586,7 @@ fn main() -> Result<(), slint::PlatformError> {
     // 启动时逐个 hip 认一遍制作版本；没被手动锁定的工程顺手修正到正确安装
     let mut projects = ui_db.load_projects();
     apply_project_order(&ui_db, &mut projects);
+    ensure_unique_hip_tones(&mut projects);
     for p in projects.iter_mut() {
         p.auto_version = houdini::detect_hip_version(&p.hip);
         if !p.pinned {
@@ -3611,6 +3694,8 @@ fn main() -> Result<(), slint::PlatformError> {
         let mut drop_ready = false;
         // 双击计数器：坐标相同的两次双击也要各自触发一次刷新
         let mut dbl_tick: i32 = 0;
+        // 鼠标按下计数器：输入框靠它判断用户是否点到了框外，从而主动失焦提交
+        let mut press_tick: i32 = 0;
         // 自检：--drop-test <路径> 会在挂好接收器后自己投一次拖放
         let mut drop_test: Option<PathBuf> = std::env::args()
             .skip_while(|a| a != "--drop-test")
@@ -3689,6 +3774,19 @@ fn main() -> Result<(), slint::PlatformError> {
                     fa.set_y((py as f32 / s).round() as i32);
                     dbl_tick = dbl_tick.wrapping_add(1);
                     fa.set_tick(dbl_tick);
+                }
+
+                // 任意鼠标按下（含空白处、按钮、标题栏）都通知界面：正在编辑的帧范围
+                // 输入框若发现按点在自己的矩形之外，就 clear-focus 走失焦提交。
+                // 点在输入框内部不触发，保留选字/改光标/拖动选择。
+                if let Some((px, py)) = windrop::take_press() {
+                    let s = ui.window().scale_factor();
+                    let s = if s > 0.1 { s } else { 1.0 };
+                    let fa = ui.global::<FieldActions>();
+                    fa.set_press_x((px as f32 / s).round() as i32);
+                    fa.set_press_y((py as f32 / s).round() as i32);
+                    press_tick = press_tick.wrapping_add(1);
+                    fa.set_press_tick(press_tick);
                 }
 
                 let mut queue_changed = false;
@@ -3894,6 +3992,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 .and_then(|s| s.parse::<u64>().ok())
                 .unwrap_or(1500);
             let ui_weak = ui.as_weak();
+            let app_dbg = app.clone();
             slint::Timer::single_shot(Duration::from_millis(delay), move || {
                 if let Some(ui) = ui_weak.upgrade() {
                     let mut parts = name.split(':');
@@ -3915,6 +4014,11 @@ fn main() -> Result<(), slint::PlatformError> {
                         }
                         "toggle-multi" => ui.invoke_toggle_multi(),
                         "toggle-devices" => ui.invoke_toggle_devices(),
+                        // 退出确认回归：有任务在执行时弹浮层，快照能截到；
+                        // 空闲时不弹（和真关窗一致），真关窗路径用 WM_CLOSE 验
+                        "quit-confirm" => {
+                            show_quit_confirm(&ui, &app_dbg.borrow());
+                        }
                         // 界面回归用：把第 i 行直接标成「被拖动」，快照才能截到抬起样式
                         // （只改界面属性 drag-shot，不动工程顺序，所以截完就能退出）
                         "drag-lift" => {
@@ -4015,15 +4119,32 @@ fn main() -> Result<(), slint::PlatformError> {
     // 窗口尺寸：恢复上次关闭时的尺寸（首次运行 = 1600x820）
     restore_win_size(&ui, &app.borrow());
 
-    // 正常关闭时落库
+    // 点关闭按钮（X / Alt+F4）：
+    //  - 有任务正在执行 → 弹确认框并保住窗口，真正退出交给 `on_quit_confirmed`
+    //  - 没有任务在执行 → 不打扰，存好窗口尺寸直接关闭
     {
         let ui_weak = ui.as_weak();
         let app_close = app.clone();
         ui.window().on_close_requested(move || {
-            if let Some(ui) = ui_weak.upgrade() {
+            let Some(ui) = ui_weak.upgrade() else {
+                return slint::CloseRequestResponse::HideWindow;
+            };
+            if show_quit_confirm(&ui, &app_close.borrow()) {
+                slint::CloseRequestResponse::KeepWindowShown
+            } else {
                 save_win_size(&ui, &app_close.borrow());
+                slint::CloseRequestResponse::HideWindow
             }
-            slint::CloseRequestResponse::HideWindow
+        });
+    }
+    {
+        let app = app.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_quit_confirmed(move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            save_win_size(&ui, &app.borrow());
+            let _ = ui.hide();
+            let _ = slint::quit_event_loop();
         });
     }
 
@@ -4275,7 +4396,122 @@ mod project_order_tests {
             global: (1, 100),
             loading: false,
             error: None,
+            hip_tone: 0,
         }
+    }
+
+    fn proj_tone(key: &str, tone: i32) -> Project {
+        let mut p = proj(key);
+        p.hip_tone = tone;
+        p
+    }
+
+    #[test]
+    fn loaded_projects_get_unique_hip_tones() {
+        // 老库/新读进来的工程可能都带默认 0：统一分配后必须互不重复
+        let mut projects = vec![proj("a"), proj("b"), proj("c")];
+        ensure_unique_hip_tones(&mut projects);
+        let tones: Vec<i32> = projects.iter().map(|p| p.hip_tone).collect();
+        assert_eq!(tones, vec![0, 1, 2]);
+
+        // 已经有唯一值时保持原样，不会因为重启整体换色
+        let mut projects = vec![proj_tone("a", 3), proj_tone("b", 1)];
+        ensure_unique_hip_tones(&mut projects);
+        let tones: Vec<i32> = projects.iter().map(|p| p.hip_tone).collect();
+        assert_eq!(tones, vec![3, 1]);
+    }
+
+    #[test]
+    fn next_free_hip_tone_skips_taken_slots_and_reuses_freed() {
+        let projects = vec![proj_tone("a", 0), proj_tone("b", 2)];
+        assert_eq!(next_free_hip_tone(&projects), 1);
+        // 删掉中间工程后空出来的槽可以给新工程
+        let projects = vec![proj_tone("a", 0), proj_tone("c", 1)];
+        assert_eq!(next_free_hip_tone(&projects), 2);
+    }
+
+    fn job_cat(id: &str, key: &str, cat: Category) -> JobSpec {
+        let mut j = job(id, key);
+        j.category = cat;
+        j
+    }
+
+    fn keys_cats(jobs: &[JobSpec]) -> Vec<(&str, Category)> {
+        jobs.iter()
+            .map(|j| (j.project_key.as_str(), j.category))
+            .collect()
+    }
+
+    #[test]
+    fn new_job_joins_its_own_hip_group() {
+        // 队列已经是 A 组 + B 组；A 的新节点必须插回 A 组末尾，而不是排到队尾
+        let mut jobs = vec![
+            job("a1", "a"),
+            job("a2", "a"),
+            job("b1", "b"),
+            job("b2", "b"),
+        ];
+        let pos = grouped_insert_pos(&keys_cats(&jobs), "a", Category::Render);
+        assert_eq!(pos, 2, "A 的新渲染节点应插到 A 组之后、B 组之前");
+        jobs.insert(pos, job("a3", "a"));
+        let ids: Vec<&str> = jobs.iter().map(|j| j.id.as_str()).collect();
+        assert_eq!(ids, vec!["a1", "a2", "a3", "b1", "b2"]);
+
+        // 新工程没有对应分组时排到队尾，自成一组
+        let pos = grouped_insert_pos(&keys_cats(&jobs), "c", Category::Render);
+        assert_eq!(pos, jobs.len());
+    }
+
+    #[test]
+    fn new_cache_stays_before_renders_inside_its_group() {
+        // A 组：缓存、渲染；B 组：渲染。给 B 加缓存应插在 B 组渲染之前，而不是 A 组里
+        let jobs = vec![
+            job_cat("a1", "a", Category::Cache),
+            job_cat("a2", "a", Category::Render),
+            job_cat("b1", "b", Category::Render),
+            job_cat("b2", "b", Category::Render),
+        ];
+        assert_eq!(
+            grouped_insert_pos(&keys_cats(&jobs), "b", Category::Cache),
+            2,
+            "B 的新缓存要排在 B 组最前"
+        );
+        // 已有缓存时排在该组最后一个缓存之后
+        let jobs = vec![
+            job_cat("a1", "a", Category::Cache),
+            job_cat("b1", "b", Category::Cache),
+            job_cat("b2", "b", Category::Render),
+        ];
+        assert_eq!(
+            grouped_insert_pos(&keys_cats(&jobs), "b", Category::Cache),
+            2
+        );
+        // 给 A 追加渲染：仍在 A 组里（缓存之后、A 组末尾）
+        let jobs = vec![
+            job_cat("a1", "a", Category::Cache),
+            job_cat("a2", "a", Category::Render),
+            job_cat("b1", "b", Category::Render),
+        ];
+        assert_eq!(
+            grouped_insert_pos(&keys_cats(&jobs), "a", Category::Render),
+            2
+        );
+    }
+
+    #[test]
+    fn same_hip_split_into_two_runs_joins_the_last_group() {
+        // 同工程被手动拖成两段：新节点并入最后一段，不在中间另起一组
+        let jobs = vec![
+            job("a1", "a"),
+            job("b1", "b"),
+            job("a2", "a"),
+            job("c1", "c"),
+        ];
+        assert_eq!(
+            grouped_insert_pos(&keys_cats(&jobs), "a", Category::Render),
+            3,
+            "应插在最后一段 A 之后、C 之前"
+        );
     }
 
     fn job(id: &str, key: &str) -> JobSpec {
@@ -4497,29 +4733,25 @@ mod hip_tag_tests {
             "Y:\\2026\\ZhuiGuang\\b30\\b30365\\efx\\task\\houdini\\hip\\b30365.efx.sim_water.v012.hip",
         ];
         for k in keys {
-            let s = hip_slot(k);
-            assert!((0..HIP_SLOTS as i32).contains(&s), "{k} 取到越界色槽 {s}");
-            // 同一工程每次算出来必须一样：颜色跟着 hip 走，不跟着列表位置走
-            assert_eq!(s, hip_slot(k), "同一个 hip 的色槽不稳定");
+            let s = hip_slot_hash(k);
+            assert!((0..HIP_HASH_SLOTS as i32).contains(&s), "{k} 取到越界色槽 {s}");
+            // 操作端兜底色槽要稳定：同一个 hip 每次都一样
+            assert_eq!(s, hip_slot_hash(k), "同一个 hip 的色槽不稳定");
         }
     }
 
     #[test]
-    fn palette_branch_count_matches_slots() {
-        // app.slint 的 Hip.tone() 是「暗色 6 个分支 + 浅色 6 个分支」。
-        // 只改 Rust 的 HIP_SLOTS 而忘了改调色板时，多出来的槽会静默落到末尾的默认色，
-        // 表现为「几个 hip 颜色一样」，界面上看不出来是 bug。
+    fn palette_uses_unbounded_golden_angle_hues() {
+        // app.slint 的 Hip.tone() 不再用固定几个分支的调色板：槽号经黄金角展开成
+        // 色相，保证任意多个工程也不会撞色。改回有限分支会让不同工程出现同色。
         let src = include_str!("../ui/app.slint");
         let start = src.find("global Hip").expect("app.slint 里找不到 Hip 调色板");
         let rest = &src[start..];
         let end = rest.find("\n}\n").expect("Hip 调色板没有闭合");
         let body = &rest[..end];
-        let colors = body.matches('#').count();
-        assert_eq!(
-            colors as u64,
-            HIP_SLOTS * 2,
-            "调色板色值数量 {colors} 与 HIP_SLOTS({HIP_SLOTS})*2 对不上"
-        );
+        assert!(body.contains("hsv("), "Hip.tone 应该用 hsv 动态生成颜色");
+        assert!(body.contains("137.508"), "Hip.tone 应该按黄金角展开色相");
+        assert!(body.contains("mod("), "色相需要取模落在 0..360 度");
     }
 
     #[test]
@@ -4614,5 +4846,27 @@ mod hip_tag_tests {
         assert_eq!(display_path(uni), "//server/share/shot/a.hip");
         let rel = std::path::Path::new("devtest/sh010/sh010_efx.hip");
         assert_eq!(display_path(rel), "devtest/sh010/sh010_efx.hip");
+    }
+}
+
+#[cfg(test)]
+mod quit_confirm_tests {
+    use super::*;
+
+    #[test]
+    fn no_confirm_when_nothing_is_running() {
+        // 空闲和「只有排队、没有执行中」都不该拦退出
+        assert!(quit_hint_text(0, 0).is_none());
+        assert!(quit_hint_text(0, 5).is_none());
+    }
+
+    #[test]
+    fn hint_mentions_running_and_queued_counts() {
+        let h = quit_hint_text(2, 0).expect("有任务执行时必须弹确认");
+        assert!(h.contains("2 个任务正在执行"), "{h}");
+        assert!(!h.contains("排队"), "{h}");
+
+        let h = quit_hint_text(3, 4).expect("有任务执行时必须弹确认");
+        assert!(h.contains("3 个任务正在执行") && h.contains("4 个排队"), "{h}");
     }
 }

@@ -27,6 +27,12 @@ mod imp {
     const WM_COPYGLOBALDATA: u32 = 0x0049;
     const WM_LBUTTONDOWN: u32 = 0x0201;
     const WM_LBUTTONUP: u32 = 0x0202;
+    const WM_RBUTTONDOWN: u32 = 0x0204;
+    const WM_MBUTTONDOWN: u32 = 0x0207;
+    /// 非客户区（标题栏、边框等）的按下：不经过 Slint 的点击分发，单独当成「框外点击」
+    const WM_NCLBUTTONDOWN: u32 = 0x00A1;
+    const WM_NCRBUTTONDOWN: u32 = 0x00A4;
+    const WM_NCMBUTTONDOWN: u32 = 0x00A7;
 
     /// 子类化 ID，随便取一个不会撞的值
     const SUBCLASS_ID: usize = 0x4852_5100;
@@ -56,6 +62,9 @@ mod imp {
     });
     /// 有待处理的「双击」，值为窗口客户区坐标（物理像素）
     static DOUBLE_CLICK: Mutex<Option<(i32, i32)>> = Mutex::new(None);
+    /// 最近一次鼠标按下的窗口客户区坐标（物理像素）；非客户区记为 (-1, -1)。
+    /// 界面定时器每 50ms 取走，通知 Slint 让焦点输入框在点到框外时主动失焦。
+    static PRESS_POINT: Mutex<Option<(i32, i32)>> = Mutex::new(None);
     /// 双击允许的时间窗（毫秒）与位移（像素）
     const DBL_MS: u32 = 450;
     const DBL_SLOP: i32 = 4;
@@ -234,6 +243,16 @@ mod imp {
                 }
             }
             return 0;
+        }
+        if matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN) {
+            let (x, y) = client_xy(lp);
+            if let Ok(mut p) = PRESS_POINT.lock() {
+                *p = Some((x, y));
+            }
+        } else if matches!(msg, WM_NCLBUTTONDOWN | WM_NCRBUTTONDOWN | WM_NCMBUTTONDOWN) {
+            if let Ok(mut p) = PRESS_POINT.lock() {
+                *p = Some((-1, -1));
+            }
         }
         if msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP {
             track_click(msg, lp);
@@ -570,6 +589,12 @@ mod imp {
         DOUBLE_CLICK.lock().ok().and_then(|mut q| q.take())
     }
 
+    /// 取走最近一次鼠标按下的客户区坐标（物理像素）；没有则返回 None。
+    /// 非客户区（标题栏等）以 (-1, -1) 返回，调用方当作「点在所有输入框之外」。
+    pub fn take_press() -> Option<(i32, i32)> {
+        PRESS_POINT.lock().ok().and_then(|mut p| p.take())
+    }
+
     /// 累计成功接收的次数。
     pub fn drop_count() -> usize {
         DROP_COUNT.load(Ordering::SeqCst)
@@ -715,6 +740,10 @@ mod imp {
         None
     }
 
+    pub fn take_press() -> Option<(i32, i32)> {
+        None
+    }
+
     pub fn drop_count() -> usize {
         0
     }
@@ -730,7 +759,7 @@ mod imp {
 
 pub use imp::{
     Report, drop_count, install, is_hovering, post_drop, set_big_icon, set_dark_titlebar,
-    take_double_click, take_dropped, work_area,
+    take_double_click, take_dropped, take_press, work_area,
 };
 
 /// 从 Slint 窗口取出原生窗口句柄（Windows 的 HWND）。

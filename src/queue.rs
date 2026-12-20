@@ -573,8 +573,8 @@ fn run(rx: Receiver<Cmd>, evt: Sender<Event>, db: Db, cmd_tx: Sender<Cmd>) {
                     let _ = evt.send(Event::Queue(snapshot(&rt)));
                 }
                 Cmd::SubmitJobs(specs) => {
-                    // 从操作端来的任务一律排到队尾：ord 就是 rt 的下标，
-                    // 谁先提交谁先跑，客户端不能插队（要插队得自己上移）。
+                    // 从操作端来的任务按工程归入对应分组，没有对应工程时排到队尾：
+                    // ord 就是 rt 的下标，客户端不能插队（要插队得自己上移）。
                     let mut added = 0usize;
                     let mut dup = 0usize;
                     let mut blind = 0usize;
@@ -602,6 +602,15 @@ fn run(rx: Receiver<Cmd>, evt: Sender<Event>, db: Db, cmd_tx: Sender<Cmd>) {
                                 None => no_hython = true,
                             }
                         }
+                        // 落点按工程归入对应分组（同 hip 保持连续，组内缓存先于渲染），
+                        // 队列里还没有这个工程时才排到队尾；同批提交按顺序依次落位
+                        let pos = {
+                            let items: Vec<(&str, Category)> = rt
+                                .iter()
+                                .map(|r| (r.spec.project_key.as_str(), r.spec.category))
+                                .collect();
+                            grouped_insert_pos(&items, &spec.project_key, spec.category)
+                        };
                         let done = done_cache.remove(&id).unwrap_or_default();
                         let mut r = Rt::new(spec, JobStatus::Queued, 0, done);
                         if !visible {
@@ -615,7 +624,7 @@ fn run(rx: Receiver<Cmd>, evt: Sender<Event>, db: Db, cmd_tx: Sender<Cmd>) {
                                 r.spec.houdini
                             );
                         }
-                        rt.push(r);
+                        rt.insert(pos, r);
                         added += 1;
                     }
                     if added > 0 {
@@ -626,7 +635,7 @@ fn run(rx: Receiver<Cmd>, evt: Sender<Event>, db: Db, cmd_tx: Sender<Cmd>) {
                             .collect();
                         db.save_jobs(&batch);
                         let _ = evt.send(Event::Queue(snapshot(&rt)));
-                        log(&evt, format!("收到 {added} 个新任务，已排到队尾"));
+                        log(&evt, format!("收到 {added} 个新任务，已归入对应工程分组"));
                     }
                     if dup > 0 {
                         log(&evt, format!("{dup} 个任务是重复提交（同一节点），已忽略"));

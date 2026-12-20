@@ -89,14 +89,14 @@ global Tone {
     }
 }
 
-// hip 身份色：同一个 hip 永远落到同一个槽（Rust 侧 hip_slot 按 key 哈希）。
-// 只用来「配对」，不表示状态，所以避开状态色（蓝/绿/红）的语义，取低饱和的灰调彩。
-// 暗色下取提亮版，浅色下取压暗版，两种主题下都能压在卡片底上看清。
+// hip 身份色：同一个 hip 永远落到同一个槽（Rust 侧按工程分配，保证互不重复）。
+// 槽号用黄金角展开成色相，任意多个工程颜色都不撞；只用来「配对」，不表示状态，
+// 所以取低饱和的灰调彩。暗色下取提亮版，浅色下取压暗版，两种主题下都看得清。
 global Hip {
     public pure function tone(i: int) -> color {
         return Theme.dark
-            ? (i == 1 ? #5cb3a2 : i == 2 ? #d98a9a : i == 3 ? #7fb0d8 : i == 4 ? #a8b06a : i == 5 ? #c58ab8 : #a08bd0)
-            : (i == 1 ? #1f7f6d : i == 2 ? #b3525f : i == 3 ? #2f6da3 : i == 4 ? #6c7a2e : i == 5 ? #8d4f86 : #6d4fa8);
+            ? hsv(mod(15.0 + (i * 1.0) * 137.508, 360.0), 0.46, 0.74)
+            : hsv(mod(15.0 + (i * 1.0) * 137.508, 360.0), 0.72, 0.52);
     }
 }
 
@@ -397,6 +397,12 @@ export global FieldActions {
     /// 双击点的窗口坐标，逻辑像素
     in-out property <int> x: 0;
     in-out property <int> y: 0;
+    /// 任意一次鼠标按下的次数（左/右/中键、含窗口非客户区），每次 +1；
+    /// 配合 press-x/y 让正在编辑的 Field 在点到框外时主动失焦提交
+    in-out property <int> press-tick: 0;
+    /// 按下的窗口坐标，逻辑像素；窗口非客户区用 (-1, -1) 表示「框外」
+    in-out property <int> press-x: 0;
+    in-out property <int> press-y: 0;
 }
 
 // 自绘输入框：避免原生控件在暗色下风格割裂
@@ -414,6 +420,8 @@ component Field inherits Rectangle {
     callback committed(string);
     /// 转发 FieldActions.tick，才能用 changed 监听（Slint 的 changed 只认裸标识符）
     private property <int> dbl-tick: FieldActions.tick;
+    /// 每次鼠标按下都转发一次，用于点到输入框外时主动失焦
+    private property <int> press-tick: FieldActions.press-tick;
     /// 单独提一手，才能在组件体里 changed（不能直接 changed ti.has-focus）
     private property <bool> focused: ti.has-focus;
     width: w;
@@ -433,6 +441,18 @@ component Field inherits Rectangle {
             && FieldActions.y * 1px >= self.absolute-position.y
             && FieldActions.y * 1px <= self.absolute-position.y + self.height) {
             ti.select-all();
+        }
+    }
+    changed press-tick => {
+        // Slint 点空白/普通控件不会自己夺走 TextInput 的焦点；点在别的可输入控件上
+        // 才会移焦。这里由窗口过程上报每次按下的坐标，点到本框外就主动 clear-focus，
+        // 让 changed focused 走统一的 committed 提交路径。框内点击（选字/改光标）不动。
+        if (ti.has-focus
+            && (FieldActions.press-x * 1px < self.absolute-position.x
+                || FieldActions.press-x * 1px > self.absolute-position.x + self.width
+                || FieldActions.press-y * 1px < self.absolute-position.y
+                || FieldActions.press-y * 1px > self.absolute-position.y + self.height)) {
+            ti.clear-focus();
         }
     }
     // 失焦即提交：原来不提交的话，用户改完直接点「开始」会用到旧值
@@ -1041,6 +1061,10 @@ export component AppWindow inherits Window {
     in-out property <int> range-invalid: -1;
     /// 有文件正悬停在窗口上（由 Rust 侧 OLE DragEnter/DragLeave 驱动）
     in-out property <bool> drag-hover: false;
+    /// 退出确认浮层：点窗口关闭按钮且**有任务正在执行**时由 Rust 侧置 true；空闲时直接关窗
+    in-out property <bool> quit-confirm-open: false;
+    /// 确认框里的说明文字：Rust 侧按当前执行中 / 排队数生成
+    in property <string> quit-hint: "确定要退出 Houdini 渲染队列吗？";
 
     // ── 多机执行 ──
     /// 设备面板开关
@@ -1163,6 +1187,8 @@ export component AppWindow inherits Window {
     callback reanalyze();
     callback version-changed(int);
     callback toggle-theme();
+    /// 退出确认框里点了「退出程序」：Rust 侧保存窗口尺寸并关闭窗口
+    callback quit-confirmed();
 
 
     // 根内容铺满窗口。这里**不能**写 width: root.width / height: root.height：
@@ -1329,6 +1355,11 @@ export component AppWindow inherits Window {
                             // 默认 mouse-drag-pan-enabled = true，列表一长（能纵向平移）就会
                             // 在超过 4px 时把拖动判成滚动。滚轮不受这个开关影响，照旧能滚。
                             mouse-drag-pan-enabled: false;
+                            // Slint 1.19 的 Flickable 只从「布局子元素」折叠 content-height，
+                            // 绝对定位画布是个光 Rectangle，不显式绑的话 content-height 恒等于
+                            // 视口高：滚动条不出现、滚轮也滚不动（内容还被裁掉）。画布自己撑多高，
+                            // 内容就多高
+                            content-height: shot-content.height;
                             // 和执行区队列同一套：绝对定位画布 + 末尾幽灵层。
                             // 每行的 y 由 Rust 按行几何算好下发，界面只管 animate y，
                             // 别的行于是自己滑开让位——布局流里做不到这个效果
@@ -1338,10 +1369,10 @@ export component AppWindow inherits Window {
                                 // preferred-width 形成互相依赖
                                 width: left-body.width - 18px;
                                 // 至少撑满视口：ScrollView 在内容比视口矮时会把内容垂直居中，
-                                // 工程少的时候卡片就浮在中间、顶上留一块空
-                                height: root.shot-total-h < parent.height
-                                    ? parent.height
-                                    : root.shot-total-h;
+                                // 工程少的时候卡片就浮在中间、顶上留一块空。
+                                // 不能用 parent.height：那是隐藏的 content 元素，现在反过来
+                                // 由 content-height（= 本元素高度）驱动，会成环
+                                height: Math.max(root.shot-total-h, shots-sv.height);
                                 for shot[i] in root.shots : ShotCard {
                                     x: 0;
                                     width: parent.width;
@@ -1651,15 +1682,18 @@ export component AppWindow inherits Window {
                                 // 卡片靠鼠标拖动排序，别让 ScrollView 把按住拖动判成滚动
                                 // （滚轮不受影响）
                                 mouse-drag-pan-enabled: false;
+                                // 纵向滚动条走 Slint 默认那根（Fluent 细线 + 悬停加宽出箭头），
+                                // 与节点区 ListView 完全一致，不再自绘
+                                // 同左栏工程列表：绝对定位画布不是布局，必须把画布高度显式
+                                // 绑给 content-height，否则 Flickable 认为内容只和视口一样高
+                                content-height: q-content.height;
 
                                 q-content := Rectangle {
                                     width: q-wrap.width - 18px;
                                     // 高度必须**至少撑满视口**：ScrollView 在内容比视口矮时会把内容
                                     // 垂直居中（不是贴顶），队列少的时候卡片就浮在中间、顶上留一大块空。
                                     // 撑满之后内容永远 ≥ 视口，y=0 才是真的顶部，滚动范围也不会多出来
-                                    height: root.queue-total-h < q-wrap.height
-                                        ? q-wrap.height
-                                        : root.queue-total-h;
+                                    height: Math.max(root.queue-total-h, queue-sv.height);
                                     background: transparent;
 
                                     for r[i] in root.queue : QueueCard {
@@ -2165,6 +2199,90 @@ export component AppWindow inherits Window {
                         }
                         Rectangle { horizontal-stretch: 1; }
                         TBtn { label: "关闭"; kind: 1; w: 70px; clicked => { root.font-panel-open = false; } }
+                    }
+                }
+            }
+        }
+
+        // ── 退出确认浮层 ──
+        // 点窗口关闭按钮（X / Alt+F4）只弹这一层，不直接退出；必须明确选「退出程序」。
+        // 点遮罩不算取消（TouchArea 空接），避免手滑点空白就把确认框关了；
+        // 取消请点「取消」。放在所有浮层最后声明，保证盖在最上面。
+        if root.quit-confirm-open : Rectangle {
+            x: 0;
+            y: 0;
+            width: parent.width;
+            height: parent.height;
+            background: #000000aa;
+            TouchArea { }
+            quit-box := Rectangle {
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                width: 420px;
+                height: quit-body.preferred-height + 44px;
+                border-radius: 12px;
+                background: Theme.panel;
+                border-width: 1px;
+                border-color: Theme.border-2;
+                quit-body := VerticalLayout {
+                    padding: 22px;
+                    spacing: 12px;
+                    HorizontalLayout {
+                        spacing: 10px;
+                        Rectangle {
+                            y: (parent.height - 26px) / 2;
+                            width: 26px;
+                            height: 26px;
+                            border-radius: 13px;
+                            background: Theme.err-soft;
+                            border-width: 1px;
+                            border-color: Theme.err-line;
+                            Text {
+                                text: "!";
+                                font-size: Fonts.size(14px);
+                                font-weight: 700;
+                                color: Theme.err;
+                                width: parent.width;
+                                height: parent.height;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+                        Text {
+                            text: "确认退出？";
+                            font-size: Fonts.size(15px);
+                            font-weight: 600;
+                            color: Theme.text;
+                            vertical-alignment: center;
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                    }
+                    Text {
+                        text: root.quit-hint;
+                        font-size: Fonts.size(11.5px);
+                        color: Theme.text-2;
+                        wrap: word-wrap;
+                    }
+                    Rectangle { vertical-stretch: 1; }
+                    HorizontalLayout {
+                        spacing: 10px;
+                        Rectangle { horizontal-stretch: 1; }
+                        TBtn {
+                            label: "取消";
+                            w: 88px;
+                            h: 28px;
+                            clicked => { root.quit-confirm-open = false; }
+                        }
+                        TBtn {
+                            label: "退出程序";
+                            kind: 3;
+                            w: 96px;
+                            h: 28px;
+                            clicked => {
+                                root.quit-confirm-open = false;
+                                root.quit-confirmed();
+                            }
+                        }
                     }
                 }
             }

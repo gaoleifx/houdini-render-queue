@@ -204,6 +204,8 @@ impl Db {
                     global: (gstart as i32, gend as i32),
                     loading: false,
                     error: None,
+                    // 启动时由 ensure_unique_hip_tones 按工程列表统一分配互不重复的值
+                    hip_tone: 0,
                 });
             }
         }

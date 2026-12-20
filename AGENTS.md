@@ -78,7 +78,8 @@ dist/            可分发产物（exe + python/），改完要手动同步
 ```
 
 - 节点来源三处：`/out` 的 ROP、`/stage` 的 LOP 渲染节点、`/obj` 下的 **SOP 缓存节点**（只认类型白名单，不做参数启发式，否则 `file1`/`null` 会被误判成缓存）。
-- 缓存**永远排在渲染之前**（分类排序 + 队列插入顺序）。
+- 缓存**永远排在渲染之前**（分类排序 + 队列插入顺序）；同一工程的任务在队列里保持连续分组，新加入的节点按 `project_key` 归入自己那组（`grouped_insert_pos`），组内缓存仍排在渲染之前。
+- 每个工程的 `hip_tone` 互不重复（`next_free_hip_tone` / `ensure_unique_hip_tones`），左栏方块、队列色条、分组标题共用；`app.slint` 的 `Hip.tone()` 用黄金角 `hsv()` 展开色相，不再有固定色槽上限。
 - 每个 hip 默认用**文件里记录的制作版本**匹配本机安装（`_HIP_SAVEVERSION`，精确版本优先，同主次版本兜底）；用户手动选过则 `pinned = true`，不再跟随。
 
 ### 4.2 执行队列
@@ -291,6 +292,11 @@ Slint 1.19 的坑（都在这里踩过，改 UI 前必读）：
    中栏必须显式写 `max-width: 100000px`：不写时 Slint 把它的 max 当成和 min 一样大，窗口最宽只能到「几栏 max 之和」。
 9. `ScrollView` 里的内容宽度绑**面板**宽度（`left-body.width - 18px`），不要绑 `visible-width` 或 `root.width`
    ——前者和 ScrollView 的 preferred-width 互相依赖，后者会把窗口尺寸钉死。
+10. **Slint 点空白/普通控件不会自动夺走 `TextInput` 焦点**（只有点到另一个可获焦控件才会移焦）。
+   帧范围的「点窗口任意处失焦提交」是 `windrop` 子类记录每次 `WM_*BUTTONDOWN` / `WM_NC*BUTTONDOWN`
+   （非客户区记为 `(-1,-1)`）→ `take_press()` → 定时器写 `FieldActions.press-x/y/press-tick` →
+   各 `Field` 发现按点在自身矩形外就 `ti.clear-focus()`。不要改回只等 `changed focused`；
+   框内按点必须跳过，否则点输入框选字会立刻提交。回归：`python devtest/click_blur.py`。
 
 窗口尺寸记忆：`meta` 里 `win_w` / `win_h`（逻辑像素，物理像素按 scale-factor 折回）+ `win_max`。
 `on_close_requested` 落库一次，另有 1s 轮询兜底（被强杀也不丢）；启动 `restore_win_size()` 读回来并夹进当前屏幕工作区
@@ -367,7 +373,7 @@ python devtest/client_probe.py --master 127.0.0.1:7878 --token TEST01 --host PC-
 ```
 
 操作端特有的回归点：顶栏状态文字要出现 `↔ <地址>（<主机名>）`；别人的任务卡片带
-「来自 X 机」且 ▲▼× 变淡；操作端勾选节点后调度中心日志要有「收到 N 个新任务，已排到队尾」；
+「来自 X 机」且 ▲▼× 变淡；操作端勾选节点后调度中心日志要有「收到 N 个新任务，已归入对应工程分组」；
 关掉调度中心后操作端状态栏要变「未连接调度中心」并自己重连回来。
 
 给别人配机器时不要现编步骤：照 `docs/agent-setup-machine.md`（全角色 Agent 手册：
@@ -387,7 +393,7 @@ python devtest/client_probe.py --master 127.0.0.1:7878 --token TEST01 --host PC-
 8. **状态字符串中英双写**：库和快照里 `status` 可能存 `success` 也可能存 `成功`，`JobStatus::parse` 两者都认。新增状态别忘了同步。
 9. **引擎主循环用 `recv_timeout(120ms)` + `pending_cmd`**，不要改回 `sleep`，否则勾选/删除要干等一轮。
 10. **`cargo:rustc-link-arg` 不能带引号**，路径有空格时先把 `.res` 复制到无空格目录。
-11. **帧范围输入框：`edited` 只记草稿，`committed` 才提交**。`TextInput.edited` 每敲一个字符都会触发，把 `1001-1050` 改成 `1001-1060` 的路上必然经过 `1001-`、`1001-106` 这种非法中间态（结束帧还没打完 / 比起始帧小）。把校验、写库、`sync_jobs`、报错全塞进 `edited` 的结果就是用户被自己的中间态反复打断、输入框被 `rebuild_nodes` 覆盖。现在的分工是：`edited` → `edit_range_draft`（只存取草稿 + 决定 `range-invalid` 红框），`committed`（回车 + 失焦）→ `commit_range`（解析、写库、进队列）。点「开始」「全选」等入口前先调 `flush_draft`，因为失焦和点击的先后顺序不可靠。**别再往 `edited` 里加任何写操作。**
+11. **帧范围输入框：`edited` 只记草稿，`committed` 才提交**。`TextInput.edited` 每敲一个字符都会触发，把 `1001-1050` 改成 `1001-1060` 的路上必然经过 `1001-`、`1001-106` 这种非法中间态（结束帧还没打完 / 比起始帧小）。把校验、写库、`sync_jobs`、报错全塞进 `edited` 的结果就是用户被自己的中间态反复打断、输入框被 `rebuild_nodes` 覆盖。现在的分工是：`edited` → `edit_range_draft`（只存取草稿 + 决定 `range-invalid` 红框），`committed`（回车 + 失焦）→ `commit_range`（解析、写库、进队列）。失焦包括点到窗口内任意输入框外的地方（含标题栏，靠 `windrop` 上报按下坐标）；点「开始」「全选」等入口前仍先调 `flush_draft`，因为失焦和点击的先后顺序不可靠。**别再往 `edited` 里加任何写操作。**
 12. **帧数是集合的帧数，不是 `fend - fstart + 1`**。`JobSpec.frames`（`src/frames.rs` 的 `FrameSet`）是唯一真源：
     `1052,1055,1056,1065-1070` 是 9 帧，而上下界 1052–1070 是 19 帧。进度、`plan.json`、断点续渲全部走
     `FrameSet::len()/expand()/count_done()`；`fstart`/`fend` 只用来拼显示文本和兼容老库。
