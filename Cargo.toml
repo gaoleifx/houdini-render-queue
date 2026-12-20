@@ -1,6 +1,6 @@
 [package]
 name = "houdini-render-queue"
-version = "2026.3.22"
+version = "2026.3.23"
 edition = "2024"
 
 [dependencies]

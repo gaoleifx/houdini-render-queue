@@ -55,6 +55,35 @@ fn empty_cache_hython() -> Option<PathBuf> {
     Some(bat)
 }
 
+/// 让假 hython 完全不写盘（模拟这次渲染静默没落盘）的包装脚本。
+fn untouched_cache_hython() -> Option<PathBuf> {
+    let hy = fake_hython()?;
+    let dir = std::env::temp_dir().join("hrq-live").join("untouched-hython");
+    std::fs::create_dir_all(&dir).ok()?;
+    let bat = dir.join("hython_untouched.bat");
+    // HRQ_OUTPUT_WAIT_SEC=0：失败场景不用等写盘轮询，测试跑得快
+    let body = format!(
+        "@echo off\r\nset \"HRQ_FAKE_NOFILE=1\"\r\nset \"HRQ_FAKE_FRAME_SEC=0.01\"\r\nset \"HRQ_OUTPUT_WAIT_SEC=0\"\r\ncall \"{}\" %*\r\n",
+        hy.display()
+    );
+    std::fs::write(&bat, body).ok()?;
+    Some(bat)
+}
+
+/// 假 hou 的 $HIP 固定为 devtest/out，缓存输出落在 devtest/out/geo/cache.####.bgeo.sc
+fn cache_out_path(frame: i32) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("devtest/out/geo")
+        .join(format!("cache.{frame:04}.bgeo.sc"))
+}
+
+/// 预置一份「上一次渲染留下的」旧缓存（2048 字节，与假渲染新产物同大小）
+fn seed_old_cache(frame: i32) {
+    let p = cache_out_path(frame);
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(&p, b"old!".repeat(512)).unwrap();
+}
+
 fn spawn_worker(
     exe: &Path,
     hy: &Path,
@@ -1510,5 +1539,97 @@ fn live_engine_empty_cache_remote_fails_not_success() {
         "失败原因没透出来：{:?}",
         j.message
     );
+    eng.send(Cmd::Shutdown);
+}
+
+// ===================== 旧缓存不能冒充本次成功 =====================
+//
+// 输出路径上已有上一次渲染留下的旧缓存（≥1KB）时，如果本次静默没写盘，
+// 只查「存在 + 非 0 字节」会判成功。render.py 现在渲染前后对比输出签名：
+// 旧文件原封不动 → Failed（提示未更新）；正常覆写（同大小、仅 mtime 变）→ Success。
+
+#[test]
+fn live_engine_old_cache_untouched_fails_not_success() {
+    let Some(hy) = untouched_cache_hython() else {
+        return;
+    };
+    let dir = std::env::temp_dir()
+        .join("hrq-live")
+        .join("old-cache-untouched")
+        .join("appdata");
+    let _ = std::fs::remove_dir_all(&dir);
+    let db = Db::open_at(&dir.join("state.db")).unwrap();
+    let (etx, erx) = std::sync::mpsc::channel::<Event>();
+    let eng = Engine::spawn(etx, db);
+    let hip = fake_hip("old-cache-untouched");
+    for f in [9981, 9982] {
+        seed_old_cache(f);
+    }
+    let frames = FrameSet::parse("9981-9982").unwrap();
+    eng.send(Cmd::SetJobs(vec![job("k::6100", &hip, &hy, frames)]));
+    eng.send(Cmd::Start);
+
+    let (views, logs) = pump_until(&erx, JobStatus::Failed, Duration::from_secs(60));
+    let j = views.first().expect("队列空了");
+    assert_eq!(
+        j.status,
+        JobStatus::Failed.label(),
+        "旧缓存被当成成功（status={}, progress={}）：\n{}",
+        j.status,
+        j.progress,
+        logs.join("\n")
+    );
+    assert!(
+        j.message.contains("未更新"),
+        "失败原因没透出来：{:?}",
+        j.message
+    );
+    // 旧文件原封不动
+    assert_eq!(
+        std::fs::read(cache_out_path(9981)).unwrap(),
+        b"old!".repeat(512),
+        "失败时旧缓存不该被破坏"
+    );
+    eng.send(Cmd::Shutdown);
+}
+
+#[test]
+fn live_engine_old_cache_overwrite_succeeds() {
+    let Some(hy) = fake_hython() else {
+        return;
+    };
+    let dir = std::env::temp_dir()
+        .join("hrq-live")
+        .join("old-cache-overwrite")
+        .join("appdata");
+    let _ = std::fs::remove_dir_all(&dir);
+    let db = Db::open_at(&dir.join("state.db")).unwrap();
+    let (etx, erx) = std::sync::mpsc::channel::<Event>();
+    let eng = Engine::spawn(etx, db);
+    let hip = fake_hip("old-cache-overwrite");
+    for f in [9983, 9984] {
+        seed_old_cache(f);
+    }
+    let frames = FrameSet::parse("9983-9984").unwrap();
+    eng.send(Cmd::SetJobs(vec![job("k::6101", &hip, &hy, frames)]));
+    eng.send(Cmd::Start);
+
+    let (views, logs) = pump_until(&erx, JobStatus::Success, Duration::from_secs(60));
+    let j = views.first().expect("队列空了");
+    assert_eq!(
+        j.status,
+        JobStatus::Success.label(),
+        "旧缓存正常覆写被误判失败（status={}, progress={}, message={:?}）：\n{}",
+        j.status,
+        j.progress,
+        j.message,
+        logs.join("\n")
+    );
+    // 同大小 2048 字节、仅 mtime 变：必须靠签名对比放行，且磁盘上是新内容
+    for f in [9983, 9984] {
+        let got = std::fs::read(cache_out_path(f)).unwrap();
+        assert_eq!(got.len(), 2048);
+        assert!(got.starts_with(b"fake"), "第 {f} 帧文件没被覆写");
+    }
     eng.send(Cmd::Shutdown);
 }

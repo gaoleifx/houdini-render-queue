@@ -106,31 +106,83 @@ def looks_like_cache_path(path):
     return any(low.endswith(ext) for ext in CACHE_EXTS)
 
 
-def verify_output_file(path, frame):
-    """校验该帧输出确实落盘。返回 (ok, msg, size)。
+# 目录型输出的子项快照上限：别让超大目录拖慢每帧校验
+DIR_SIG_MAX = 400
 
-    path 为空或目录型输出无法校验时返回 (True, None, None)。
-    缺失/0 字节直接判失败：以前 render() 不抛异常就当成功，静默没写盘也发 ##DONE。
+
+def path_signature(path):
+    """输出路径的轻量指纹（渲染前后对比用），返回 (kind, value)。
+
+    只要这次渲染真的写过盘，文件/目录的 mtime_ns 或大小必然变化；
+    旧文件原封不动时签名完全相同——用来抓「旧缓存冒充本次成功」。
+    """
+    try:
+        st = os.stat(path)
+    except OSError:
+        return ("none", None)
+    if os.path.isdir(path):
+        items = []
+        try:
+            with os.scandir(path) as it:
+                for i, ent in enumerate(it):
+                    if i >= DIR_SIG_MAX:
+                        items.append(("", 0, 0))
+                        break
+                    try:
+                        es = ent.stat()
+                        items.append((ent.name, es.st_mtime_ns, es.st_size))
+                    except OSError:
+                        pass
+            items.sort(key=lambda x: x[0])
+        except OSError:
+            pass
+        return ("dir", (st.st_mtime_ns, tuple(items)))
+    return ("file", (st.st_mtime_ns, st.st_size))
+
+
+def same_output_path(a, b):
+    if not a or not b:
+        return False
+    try:
+        return os.path.normcase(os.path.abspath(a)) == \
+            os.path.normcase(os.path.abspath(b))
+    except Exception:
+        return a == b
+
+
+def verify_output_file(path, frame, prev=None):
+    """校验该帧输出由**本次渲染**重新落盘。返回 (ok, msg, size)。
+
+    path 为空时返回 (True, None, None)（无法校验）。
+    prev 是渲染前抓的 path_signature(path)：旧文件原封不动（签名不变）
+    说明这次渲染根本没写出新东西，不能拿上一次的旧缓存冒充成功。
+    文件缺失 / 未更新 / 0 字节都判失败：以前 render() 不抛异常就当成功，
+    静默没写盘也发 ##DONE。
     """
     if not path:
         return True, None, None
     if "$" in path:
         return False, "帧 %d 输出路径存在未展开变量: %s" % (frame, path), None
-    try:
-        if os.path.isdir(path):
-            return True, None, None
-    except Exception:
-        pass
-    # 网络盘 / 后台刷盘可能有短暂延迟：缺失时轮询一会儿再判失败
+    # 网络盘 / 后台刷盘可能有短暂延迟：缺失或未更新时轮询一会儿再判失败
     try:
         wait_s = float(os.environ.get("HRQ_OUTPUT_WAIT_SEC", "2.0"))
     except Exception:
         wait_s = 2.0
     deadline = time.time() + max(0.0, wait_s)
-    while not os.path.exists(path):
+    cur = path_signature(path)
+    while cur[0] == "none" or (
+            prev is not None and prev[0] != "none" and cur == prev):
         if time.time() >= deadline:
-            return False, "帧 %d 未生成输出文件: %s" % (frame, path), None
+            if cur[0] == "none":
+                return False, "帧 %d 未生成输出文件: %s" % (frame, path), None
+            return False, (
+                "帧 %d 输出文件未更新，仍是上一次渲染的旧文件: %s"
+                % (frame, path)
+            ), None
         time.sleep(0.1)
+        cur = path_signature(path)
+    if cur[0] == "dir":
+        return True, None, None
     try:
         size = os.path.getsize(path)
     except Exception as e:
@@ -319,6 +371,13 @@ def main():
             canceled = True
             break
         emit("##FRAME", f)
+        # 渲染前给输出路径拍指纹：渲染后签名没变说明是上一次的旧缓存
+        pre_path = None
+        prev_sig = None
+        if cache_like and not skip_verify:
+            _pname, pre_path = get_output_path(target, f)
+            if pre_path:
+                prev_sig = path_signature(pre_path)
         try:
             if proxy is not None:
                 proxy.parm("f1").set(f)
@@ -332,8 +391,8 @@ def main():
             emit("##FAIL", "帧 %d 渲染失败: %s" % (f, e))
             return 3
         if cache_like and not skip_verify:
-            # 校验这一帧输出确实落盘，通过后才发 ##DONE；
-            # 静默没写盘（render 不抛异常但文件不存在）在这里被拦下。
+            # 校验这一帧输出确实由本次渲染落盘，通过后才发 ##DONE；
+            # 静默没写盘（render 不抛异常）与旧缓存未更新都在这里被拦下。
             _outname, outp = get_output_path(target, f)
             if not outp:
                 if not warned_no_path:
@@ -341,7 +400,10 @@ def main():
                     emit("##NOTE",
                          "无法解析节点输出路径，跳过输出文件校验：%s" % target.path())
             else:
-                ok, why, size = verify_output_file(outp, f)
+                # 渲染前后解析到的路径不一致时（例如版本参数自增）没法比旧指纹，
+                # 退回只校验存在且非空；路径一致才拿旧指纹拦截旧文件冒充。
+                prev = prev_sig if same_output_path(pre_path, outp) else None
+                ok, why, size = verify_output_file(outp, f, prev)
                 if not ok:
                     emit("##FAIL", why)
                     return 3
